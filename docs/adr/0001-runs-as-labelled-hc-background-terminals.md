@@ -1,6 +1,6 @@
 # 執行用帶標籤的 hc 背景終端機，不另外存狀態
 
-每個執行是一個 `hc run --bg --no-parent` 起的背景終端機，不加 Herdr 的 space／分頁標籤、`keep` 維持關閉，並用 `runner.repo`、`runner.command`、`runner.root`（加上程式的 pid）標籤辨識。runner 不記錄任何終端機位址，需要時用 `hc ls --all --label` 查出來。這樣 App 重開後找得回執行；重開機後執行確定不會被救回成 shell，不會被誤判成還在跑；程式結束後結束碼和最後畫面仍留在 core 裡，可以看輸出。
+每個執行是一個 `hc run --bg --no-parent` 起的背景終端機，不加 Herdr 的 space／分頁標籤、`keep` 維持關閉，並用 `runner.repo`、`runner.command`、`runner.root`（加上程式的 pid）標籤辨識。runner 不記錄任何終端機位址，需要時用 `hc connect` 的 `terminal.list` 查出來（`hc ls` 不帶標籤，`--label` 也不能只比對鍵）。這樣 App 重開後找得回執行；重開機後執行確定不會被救回成 shell，不會被誤判成還在跑；程式結束後結束碼和最後畫面仍留在 core 裡，可以看輸出。
 
 ## Considered Options
 

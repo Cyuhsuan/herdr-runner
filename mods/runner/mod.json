@@ -1,0 +1,6 @@
+{
+  "place": "none",
+  "title": "Runner",
+  "focusable": true,
+  "overlay": { "kind": "popup", "width": 420, "height": 0.7 }
+}

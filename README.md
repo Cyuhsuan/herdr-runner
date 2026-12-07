@@ -1,0 +1,145 @@
+# herdr-runner
+
+English | [繁體中文](README.zh-TW.md)
+
+A mod for Herdr App: `runner`.
+
+A popup that lists the commands of the repo your current space belongs to (API, admin site, database container...) and starts or stops each one with a button. Every start is an `hc` background terminal, so no pane or tab opens. The list shows whether each run is still alive, crashed, or stopped by you, lists runs of other repos too, and lets you look at the output at any time. The popup's text is in Traditional Chinese.
+
+![Runner](preview.png)
+
+## Requirements and limits
+
+- It needs herdr-core's `hc` (the one on your PATH, or `~/.local/bin/hc`) and `bash`.
+- It only tracks runs it started itself. Things you start by hand in a terminal are not listed.
+- No restart on crash, no start at boot, no notification when a run ends, no port or health checks.
+- After a reboot, background terminals are gone or ended; ended ones show as stopped or crashed, gone ones as not started, never as running.
+- The stop flow (your `stop.sh`, then Ctrl-C, then kill) runs in a background terminal of its own, so closing the popup does not interrupt it; `stop.sh` output is not shown.
+
+## Install
+
+Copy the mod folder into Herdr App's config folder, then check it:
+
+```sh
+cp -R mods/runner ~/.config/herdr-app/mods/runner
+herdr-app check ~/.config/herdr-app/mods/runner
+```
+
+If `~/.config/herdr-app/mods/runner` already exists, back it up or rename it first. Don't overwrite it.
+
+The mod has no palette entry and no tab-bar button of its own. Open it with:
+
+```sh
+herdr-app do mod.open --name runner
+```
+
+or bind it to a key or a button, for example `{ "command": "mod.open", "args": { "name": "runner" } }` in `keys.json`.
+
+## Script folder
+
+Commands come from a folder outside any repo, so nothing is committed:
+
+```
+~/.config/runner/
+  <repo>/                  # the main worktree's folder name
+    10-db/                 # one folder per command; the folder name is the command name
+      start.sh
+      stop.sh              # optional
+    20-api/
+      start.sh
+      stop.sh
+```
+
+- `<repo>` is the folder name of the repo's main worktree. A worktree space finds the same scripts through it, so a new worktree needs no setup.
+- Commands are listed, started and (in reverse) stopped in folder-name order. Put a number prefix on the folder (`10-db`, `20-api`) so dependencies start first.
+- A repo with no folder, or an empty one, shows "not configured".
+
+## Script rules
+
+- Scripts are called as `bash <script>`, so they do not need the execute bit. Keep them compatible with macOS's bash 3.2 (no associative arrays, no `mapfile`, no `${var,,}`).
+- The working directory is the root of the current worktree. Different worktrees run their own code.
+- The environment is the login environment Herdr's core captured. If you need `.zshrc` or a particular node version, load it in the script.
+- **`start.sh` must stay in the foreground: its last line is `exec <main program>`.** Put builds and other setup before the `exec`. Runner decides a run is alive by checking that the terminal's foreground process is still the one it started; a script that backgrounds the program and exits looks like it ended.
+- `stop.sh` is optional. It gets these environment variables:
+
+  | Variable | Value |
+  | --- | --- |
+  | `RUNNER_TERMINAL` | the run's terminal address (for `hc`) |
+  | `RUNNER_PID` | the program's pid |
+  | `RUNNER_ROOT` | the worktree root the run started in |
+  | `RUNNER_REPO` | the repo name |
+  | `RUNNER_COMMAND` | the command (folder) name |
+
+### How stopping works
+
+1. The terminal is labelled `runner.stopping=1`.
+2. `stop.sh` runs, for 30 seconds at most.
+3. Five seconds after it finishes, if the program is still there, Runner sends Ctrl-C; ten seconds later, if it is still there, it kills it.
+4. Without `stop.sh` (or when the command's folder was deleted) it starts at step 3 immediately.
+
+A run that ended after you pressed stop is shown as "stopped", whatever its exit code. Ctrl-C usually ends a run with signal 2 and no exit code, so the popup shows the signal. A run that ended without you stopping it is shown as "crashed" with its exit code (or the signal).
+
+### Example: a hand-written pair
+
+`~/.config/runner/my-app/10-db/start.sh` (a dependency service in the foreground):
+
+```bash
+#!/usr/bin/env bash
+cd docker || exit 1
+exec docker compose up db
+```
+
+`~/.config/runner/my-app/10-db/stop.sh`:
+
+```bash
+#!/usr/bin/env bash
+cd docker && docker compose stop db
+```
+
+`~/.config/runner/my-app/20-api/start.sh`:
+
+```bash
+#!/usr/bin/env bash
+npm install
+npm run build
+exec node dist/server.js
+```
+
+`~/.config/runner/my-app/20-api/stop.sh` (uses the variables; the work-in-progress state is cleaned up, then Runner's Ctrl-C does the rest):
+
+```bash
+#!/usr/bin/env bash
+echo "stopping $RUNNER_COMMAND of $RUNNER_REPO (pid $RUNNER_PID) in $RUNNER_ROOT"
+rm -f "$RUNNER_ROOT/.server.lock"
+```
+
+## Use
+
+- The top line is the repo name; under it, one row per command: a status dot, the name, the status (running, stopped, crashed with the exit code, never started) and a start or stop button.
+- Start all and stop all work in folder order and in reverse. Start all skips what is already running.
+- If the same command runs in another worktree of the repo, the row says so and offers "stop that one, start this one".
+- The output button opens Herdr's peek for a running command, and a read-only text window (scrollable, with a copy-all button) for an ended one.
+- A section lists runs of other repos, each with a stop button.
+- A repo with no commands shows a setup button. It opens a `runner-setup` tab running Claude Code with `/home:runner-setup`, which needs the author's personal-layer plugin. Without it, write the scripts by hand as above.
+- The open-script-folder button opens the repo's script folder in Finder.
+
+## Herdr community
+
+A public repo with the `herdr-mod` topic shows up at herdr.dev/mods within the hour.
+
+| Path | What it is |
+| --- | --- |
+| `mods/runner/` | the mod, copied whole when installing |
+| `RECIPE.md` | the spec and the "Done when" list |
+| `preview.png` | the preview image |
+
+## Development
+
+```sh
+node --test
+herdr-app check mods/runner
+```
+
+`mods/runner/core.js` is the logic; it imports nothing and gets `hc`, `exec`, file access and sleep injected, so `test/core.test.js` drives it with fakes. Terms are in `GLOSSARY.md`, design decisions in `docs/adr/`.
+
+MIT licensed, see `LICENSE`.

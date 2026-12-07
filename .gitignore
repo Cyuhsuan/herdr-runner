@@ -1,3 +1,7 @@
+# Herdr writes these into a mod folder when loading it
+gpui-kit.d.ts
+jsconfig.json
 .claude/settings.local.json
 .DS_Store
+.claude/worktrees/
 .serena/

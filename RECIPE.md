@@ -1,0 +1,107 @@
+# Runner
+
+A Herdr App mod, `runner`: a popup that lists the commands of the repo the current space belongs to and starts or stops each one as an hc background terminal. The spec is `.scratch/runner/spec.md`; terms are in `GLOSSARY.md`; the design is in `docs/adr/0001` to `0003`.
+
+![Runner](preview.png)
+
+## What you see
+
+A popup, 420 px wide. The top line is the repo name (the main worktree's folder name, also for a worktree space). All colours come from `theme()`: running `done`, stopped `dim`, crashed `blocked`, never started `muted`, removed `blocked`.
+
+- **Not configured** (no script folder, or an empty one): 「這個 repo 還沒有設定指令」 with one 初始設定 button when the personal-layer plugin is installed in the repo, else 「請先在這個 repo 跑 `install-plugin.sh`」.
+- **Configured**: an edit bar with 重新設定 (only with the plugin) and 開啟腳本資料夾; a bulk bar with 全部啟動 and 全部停止; then one row per command, in folder-name order: a status dot, the command name, the status, 看輸出 (not for a never-started command) and one button, 啟動 or 停止. A crashed run reads 意外結束（結束碼 N）, or the signal when there is no code. A command whose folder was deleted while its run is alive reads 指令已移除 and can still be stopped.
+- **Worktree conflict row**: when another worktree of the repo runs the same command, its row has a line 「另一個 worktree 正在跑：<root>」 and a 「停止那邊、改啟動這邊」 button.
+- **其他 repo 區**: under the list, one row per running run of another repo (`repo / command`, its worktree) with a 停止 button.
+- **Output window**: 看輸出 on an ended run opens a read-only text window (760 px wide) with the last screen and history. Its top line is the command name, how it ended (exit code, else the signal) and the end time; 複製全部 copies the whole text.
+
+## How it behaves
+
+- Commands are the folders in `~/.config/runner/<repo>/`. Each has `start.sh` and `stop.sh`, called as `bash <script>`.
+- Start runs `hc run --bg --no-parent --no-notify` with the worktree root as `--cwd` and the labels `runner.repo`, `runner.command`, `runner.root`; then `runner.pid` is added from `hc get`. The previous finished run of the same command in the same worktree is removed first. A running command cannot be started again.
+- Stop labels the terminal `runner.stopping=1`, then hands the rest to `mods/runner/stop-flow.sh`, started with `hc run --bg --no-parent --no-notify --rm` (no `runner.*` labels, so it is never listed as a run). That script runs `stop.sh` (30 s at most, with `RUNNER_TERMINAL`, `RUNNER_PID`, `RUNNER_ROOT`, `RUNNER_REPO`, `RUNNER_COMMAND`), waits up to 5 s, sends Ctrl-C, and kills after 10 s more. A command without `stop.sh`, or one whose folder was removed, goes straight to Ctrl-C. Because the flow lives in its own terminal, closing the popup does not interrupt it; the popup only polls until the run has ended.
+- 全部停止 hands every flow off first, in reverse folder order, removed commands included; each flow waits for the previous one's terminal to end (`RUNNER_AFTER`), so the order holds even if the popup closes. 全部啟動 starts in folder order without waiting.
+- State: **running** = live and the foreground pid equals `runner.pid`; **stopped** = over, with `runner.stopping`, whatever the exit code or signal (Ctrl-C ends with signal 2 and no exit code); **crashed** = over, without `runner.stopping`, shown with the exit code, else the signal; **idle** (未啟動) = no run on record, or the terminal is gone (after a reboot): runner stores no state of its own, so a vanished terminal cannot be told apart.
+- The data comes from one `hc connect` call (`terminal.list`) because `hc ls` carries no labels and `--label` cannot match on a key alone. A failed call or an answer without a terminal list is an error shown in the popup, never an empty list. `terminals()` is only the trigger that re-reads it.
+
+## Built from
+
+- `mods/runner/mod.json`: a popup overlay, `place: none`, no palette entry. Open it with `herdr-app do mod.open --name runner`.
+- `mods/runner/core.js`: the core. It imports nothing; hc, exec, file access and sleep are injected. API: `createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScript })` returns `list(ctx)`, `commandNames(repo)`, `start(ctx, name)`, `stop(ctx, name)`, `startAll(ctx)`, `stopAll(ctx)`, `stopThenStart(ctx, name)`, `viewOutput(ctx, name)`, `openScriptDir(ctx)`; plus `projectFromCommonDir`, `parseGitPaths`, `runningCount`, `personalPluginEnabled`, `entryMode`, `setupAction`, `endResult`. `ctx` is `{ repo, root }`.
+- `mods/runner/stop-flow.sh`: the stop flow (stop.sh, grace, Ctrl-C, kill) as a bash 3.2 script, run in a background hc terminal. Input is the `RUNNER_*` environment.
+- `mods/runner/main.js`: `herdr` (`exec`, `hc`, `home`, `spaces`, `panes`, `focused`, `terminals`, `theme`, `checking`, `run`, `readTextFile`, `openOverlay`, `props`, `settings`), `gpui-kit`, `gpui-base`, `fs/promises`. `run("terminal.peek")` shows a running run; `run("tab.select")` / `run("tab.new")` open the setup tab; `openOverlay` opens the output window. External commands: `git rev-parse`, `hc`, `sh`, `open`, `env`, `bash`.
+- `test/core.test.js` with `test/fake-world.js` (fake hc, exec and files) and `test/stop-flow.test.js` (runs `stop-flow.sh` under `/bin/bash` with a fake `hc`): `node --test`.
+
+## Watch out
+
+- A mod cannot import files outside its own folder, so other mods cannot reuse `core.js`.
+- Neither `exec` nor `hc run` has an `env` option: the stop flow gets its variables through `env VAR=... bash stop-flow.sh`.
+- Herdr cancels a popup's unfinished tasks when it closes, so nothing that must finish (the stop flow) may run on the popup's tasks. That is why it lives in its own background terminal.
+- `init()` runs for real under `herdr-app check`; `main.js` returns before any side effect when `checking()`.
+
+## Done when
+
+Each ticket under `.scratch/runner/issues/` adds its own lines here.
+
+### Ticket 01: single command start and stop
+
+- `herdr-app check mods/runner` passes. (Checked.)
+- `node --test` passes. (Checked.)
+- [ ] With a script folder `~/.config/runner/<repo>/10-sleep/` holding `start.sh` (`exec sleep 600`) and `stop.sh` (empty), `herdr-app do mod.open --name runner` shows the repo name and one row 10-sleep, 未啟動, with a 啟動 button. (Waiting for manual check in Herdr.)
+- [ ] Pressing 啟動 turns the row to 運作中 and the button to 停止, without opening a pane or tab. (Waiting for manual check in Herdr.)
+- [ ] Pressing 停止 turns the row to 已停止 within about 20 s. (Waiting for manual check in Herdr.)
+- [ ] Starting a command whose start.sh ends with `exit 3` shows 意外結束（結束碼 3）. (Waiting for manual check in Herdr.)
+- [ ] With no script folder the popup shows the not-configured text. (Waiting for manual check in Herdr.)
+
+### Ticket 03: view output
+
+- `herdr-app check mods/runner` passes and `node --test` passes. (Checked.)
+- [ ] A running command shows a 看輸出 button; pressing it opens Herdr's peek over the tab with the live screen. (Waiting for manual check in Herdr.)
+- [ ] After stopping a command, or when one ends with `exit 3`, 看輸出 opens a read-only text window with the last screen; it scrolls and its text can be selected. (Waiting for manual check in Herdr.)
+- [ ] The window's top line shows the command name, the exit code (or the signal when there is no code) and the end time, with a 複製全部 button that copies the whole text. (Waiting for manual check in Herdr.)
+- [ ] A never-started command shows no 看輸出 button. (Waiting for manual check in Herdr.)
+
+### Ticket 05: worktree conflict
+
+- `herdr-app check mods/runner` passes. (Checked.)
+- `node --test` passes, including the conflict and stop-then-start cases. (Checked.)
+- [ ] With the same command running in worktree A, opening the popup in worktree B (same repo) shows that row with 「另一個 worktree 正在跑：<A's root>」 and a 「停止那邊、改啟動這邊」 button. (Waiting for manual check in Herdr.)
+- [ ] Pressing 「停止那邊、改啟動這邊」 stops A's run (its stop.sh first), then B's row turns 運作中. (Waiting for manual check in Herdr.)
+
+### Ticket 06: reopen, keep-as-tab, removed commands
+
+- `node --test` passes (reopen with no earlier state, shell after keep-as-tab, vanished terminal, removed command). (Checked.)
+- [x] `node --test`: a run whose command folder was deleted lists as 指令已移除 with a 停止 button, and stopping it hands the flow no `stop.sh`; a finished run of a deleted folder is not listed. (Checked.)
+- [ ] Reopen Herdr App while a command runs: the popup still shows 運作中. (Waiting for manual check in Herdr.)
+- [ ] Press 留成分頁 in peek, restart the machine: the row is 已停止 or 意外結束, not 運作中. (Waiting for manual check in Herdr.)
+- [ ] Delete the command folder of a running command: the row reads 指令已移除 and 停止 still works. (Waiting for manual check in Herdr.)
+
+### Ticket 04: start all, stop all, other repos
+
+- `herdr-app check mods/runner` passes. (Checked.)
+- `node --test` passes (start all in order and skipping running ones, stop all in reverse, other-repo list and stop, running total, worktree conflict reported per command). (Checked.)
+- [ ] With two or more commands, 全部啟動 starts them in folder order and leaves already-running rows alone; 全部停止 stops them, last folder first. (Waiting for manual check in Herdr.)
+- [ ] Run a command in another repo, then open the popup from this repo: the 其他 repo 區 lists repo, command and worktree, and its 停止 button stops it. (Waiting for manual check in Herdr.)
+- [ ] 全部啟動 on a command already running in another worktree shows the conflict as that command's error and does not stop the other one. (Waiting for manual check in Herdr.)
+
+### Ticket 09: setup and edit buttons
+
+- `herdr-app check mods/runner` passes and `node --test` passes (plugin detection, which entry to show, the setup tab action, opening the script folder). (Checked.)
+- [x] `node --test`: the plugin check reads `<main worktree>/.claude/settings.local.json` (`enabledPlugins["home@home-local"] === true`), a missing or broken file counts as not installed; 重新設定 shows only with the plugin, 開啟腳本資料夾 always on a configured repo, and a script folder that does not exist is not created. (Checked.)
+- [ ] A repo with no commands and the plugin installed shows only 初始設定; pressing it opens a `runner-setup` tab running `claude` whose first message is `/home:runner-setup`; pressing again switches to that tab. (Waiting for manual check in Herdr.)
+- [ ] A repo without the plugin shows 「請先在這個 repo 跑 `install-plugin.sh`」. (Waiting for manual check in Herdr.)
+- [ ] A configured repo shows 重新設定 and 開啟腳本資料夾 above the list; the second opens the script folder in Finder. (Waiting for manual check in Herdr.)
+- [ ] Reconfiguring while a command runs leaves that run untouched. (Waiting for manual check in Herdr.)
+
+### Ticket 10: docs and release
+
+- `node --test` passes and `herdr-app check mods/runner` passes. (Checked.)
+- `README.md`, `README.zh-TW.md` and `LICENSE` exist; the READMEs describe the script folder, the script rules and a hand-written example. (Checked against `core.js`.)
+- [ ] `preview.png` is a screenshot of the popup taken in Herdr. (Waiting for the user: README and RECIPE already point to `preview.png`.)
+- [ ] Every unchecked line above has been tried in Herdr. (Waiting for manual check in Herdr.)
+
+### Review fixes: stop outlives the popup
+
+- [x] `node --test` passes: the stop flow is handed to a background terminal with the `RUNNER_*` variables; `stop-flow.sh` runs for real under `/bin/bash` (stop.sh ends it, Ctrl-C, kill, stop.sh hang cut at its limit, no stop.sh, failing `hc get`, `RUNNER_AFTER`). (Checked.)
+- [ ] Press 停止 on a command whose `stop.sh` is only a comment, then close the popup with Esc within 5 s: the run still ends about 5 s later (Ctrl-C), and its row reads 已停止 when the popup is reopened. (Waiting for manual check in Herdr.)
+- [ ] 全部停止 with two running commands, close the popup straight away: both end, the last folder first. (Waiting for manual check in Herdr.)
+- [ ] While a stop is in progress, `hc ls --all` shows no leftover terminal after it ends (the flow's terminal is removed with `--rm`). (Waiting for manual check in Herdr.)
