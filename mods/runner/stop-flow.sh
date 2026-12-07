@@ -4,7 +4,8 @@
 # bash 3.2 compatible (macOS). Input is the environment:
 #   RUNNER_TERMINAL, RUNNER_PID, RUNNER_ROOT, RUNNER_REPO, RUNNER_COMMAND  the run to stop (stop.sh gets these too)
 #   RUNNER_STOP_SCRIPT   path of the command's stop.sh; empty goes straight to Ctrl-C
-#   RUNNER_AFTER         a terminal to wait for first (全部停止 stops in reverse order, one after another)
+#   RUNNER_ENV_REPO, RUNNER_ENV_COMMAND  the two env files loaded for stop.sh (read now, at stop time; RUNNER_* never come from them)
+#   RUNNER_AFTER        a terminal to wait for first (全部停止 stops in reverse order, one after another)
 # Only for tests: RUNNER_HC, RUNNER_STOP_POLL, RUNNER_STOP_GRACE, RUNNER_STOP_SCRIPT_LIMIT, RUNNER_STOP_INTERRUPT_WAIT, RUNNER_STOP_AFTER_LIMIT.
 
 HC="${RUNNER_HC:-$(command -v hc || echo "$HOME/.local/bin/hc")}"
@@ -14,6 +15,7 @@ SCRIPT_LIMIT="${RUNNER_STOP_SCRIPT_LIMIT:-30}"
 INTERRUPT_WAIT="${RUNNER_STOP_INTERRUPT_WAIT:-10}"
 AFTER_LIMIT="${RUNNER_STOP_AFTER_LIMIT:-120}"
 TARGET="$RUNNER_TERMINAL"
+WITH_ENV="$(dirname "${BASH_SOURCE[0]}")/run-with-env.sh" # the wrapper sits next to this script
 
 # Gone only when hc says so. A failed call says nothing, so the run counts as still there.
 is_gone() {
@@ -29,7 +31,8 @@ if [ -n "$RUNNER_AFTER" ]; then
 fi
 
 if [ -n "$RUNNER_STOP_SCRIPT" ]; then
-  env -u RUNNER_STOP_SCRIPT -u RUNNER_AFTER bash "$RUNNER_STOP_SCRIPT" &
+  env -u RUNNER_STOP_SCRIPT -u RUNNER_AFTER -u RUNNER_ENV_REPO -u RUNNER_ENV_COMMAND \
+    bash "$WITH_ENV" "$RUNNER_ENV_REPO" "$RUNNER_ENV_COMMAND" "$RUNNER_STOP_SCRIPT" &
   script_pid=$!
   begun=$SECONDS
   while kill -0 "$script_pid" 2>/dev/null; do

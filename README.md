@@ -4,7 +4,7 @@ English | [繁體中文](README.zh-TW.md)
 
 A mod for Herdr App: `runner`.
 
-A popup that lists the commands of the repo your current space belongs to (API, admin site, database container...) and starts or stops each one with a button. Every start is an `hc` background terminal, so no pane or tab opens. The list shows whether each run is still alive, crashed, or stopped by you, lists runs of other repos too, and lets you look at the output at any time. The popup's text is in Traditional Chinese.
+A popup that lists the commands of the repo your current space belongs to (API, admin site, database container...) and starts or stops each one with a button. The list is made of collapsible repo groups: the current repo first, then the other repos with their running runs. Every start is an `hc` background terminal, so no pane or tab opens. The list shows whether each run is still alive, crashed, or stopped by you, lists runs of other repos too, and lets you look at the output at any time. The popup's text is in Traditional Chinese.
 
 ![Runner](preview.png)
 
@@ -41,18 +41,41 @@ Commands come from a folder outside any repo, so nothing is committed:
 
 ```
 ~/.config/runner/
-  <repo>/                  # the main worktree's folder name
+  <repo id>/               # the main worktree's folder name
+    name                   # optional: the display name (first line)
+    env                    # optional: environment variables shared by the repo's commands
     10-db/                 # one folder per command; the folder name is the command name
       start.sh
       stop.sh              # optional
+      env                  # optional: this command's own environment variables
     20-api/
       start.sh
       stop.sh
 ```
 
-- `<repo>` is the folder name of the repo's main worktree. A worktree space finds the same scripts through it, so a new worktree needs no setup.
+- `<repo id>` is the folder name of the repo's main worktree. A worktree space finds the same scripts through it, so a new worktree needs no setup.
 - Commands are listed, started and (in reverse) stopped in folder-name order. Put a number prefix on the folder (`10-db`, `20-api`) so dependencies start first.
 - A repo with no folder, or an empty one, shows "not configured".
+- `name`, `env` and the per-command `env` are files, not folders, so they are never listed as commands.
+
+### Display name
+
+`<repo id>/name` is a one-line text file. Its first line, trimmed, is the display name shown as the repo group's title; with no file or a blank one the title is the repo id. Renaming touches nothing else: the script folder and running runs keep the repo id.
+
+### Environment variables
+
+Two optional files, both `KEY=VALUE` lines (one per line, `#` starts a comment), read by bash itself. The file is bash syntax: a value with spaces or any of `; & | $ < > ( ) #` must be wrapped in single quotes, e.g. `CS='Server=x;Database=y'`; otherwise bash cuts the value or runs the rest as a command.
+
+- `<repo id>/env` is shared by every command of the repo.
+- `<repo id>/<command>/env` belongs to one command and overrides the repo's value of the same name (the repo's file is loaded first, the command's after).
+- `RUNNER_*` (the variables listed below) are set after the files, so on a name clash runner's value wins.
+- Do not put passwords or keys in these files; they are plain text and are not masked or encrypted.
+
+A missing file is skipped. Both `start.sh` and `stop.sh` see the values as ordinary `$VAR`; the start script reads the values as of start time, the stop script the values as of stop time. Changing a file does not touch a running command; the new value applies the next time you start it, and `stop.sh` already sees it when you stop. A file with any line that fails (a syntax error, a stray space around `=`) ends that start as "crashed", and the output shows the error.
+
+Runner does this with the bundled `run-with-env.sh`: it runs `bash run-with-env.sh <repo env> <command env> <script>`, which sources the two files with `set -a` and ends with `exec bash <script>`. Only the file paths go on the command line, so the values never show in `ps`, and because of the `exec` the foreground process is still your script itself.
+
+The edit-environment-variables button (see Use) opens the repo's `env` for you.
 
 ## Script rules
 
@@ -67,7 +90,7 @@ Commands come from a folder outside any repo, so nothing is committed:
   | `RUNNER_TERMINAL` | the run's terminal address (for `hc`) |
   | `RUNNER_PID` | the program's pid |
   | `RUNNER_ROOT` | the worktree root the run started in |
-  | `RUNNER_REPO` | the repo name |
+  | `RUNNER_REPO` | the repo id |
   | `RUNNER_COMMAND` | the command (folder) name |
 
 ### How stopping works
@@ -115,13 +138,15 @@ rm -f "$RUNNER_ROOT/.server.lock"
 
 ## Use
 
-- The top line is the repo name; under it, one row per command: a status dot, the name, the status (running, stopped, crashed with the exit code, never started) and a start or stop button.
+- The list is a stack of repo groups. Each group's title is the display name and the number of running runs; click the title to fold or unfold it. The current repo's group comes first and is expanded every time the popup opens; a folded other repo stays folded after closing the popup and restarting the App.
+- In the current repo's group: one row per command: a status dot, the name, the status (running, stopped, crashed with the exit code, never started) and a start or stop button.
 - Start all and stop all work in folder order and in reverse. Start all skips what is already running.
 - If the same command runs in another worktree of the repo, the row says so and offers "stop that one, start this one".
 - The output button opens Herdr's peek for a running command, and a read-only text window (scrollable, with a copy-all button) for an ended one.
-- A section lists runs of other repos, each with a stop button.
+- The groups of other repos list only their running runs (no commands to start), each with a stop button.
 - A repo with no commands shows a setup button. It opens a `runner-setup` tab running Claude Code with `/home:runner-setup`, which needs the author's personal-layer plugin. Without it, write the scripts by hand as above.
 - The open-script-folder button opens the repo's script folder in Finder.
+- The edit-environment-variables button (on a configured repo) creates `<repo id>/env` with only explanatory comments if it is missing, then opens it in a `runner-env` tab of the current space with the script folder as working directory, and closes the popup. The editor is, in order: `$EDITOR` of your login shell (if that shell is not sh, bash or zsh, for example fish or tcsh, `/bin/zsh` is asked for the login environment instead), then `nvim`, then, if neither exists, Finder opens the script folder and the popup says nvim was not found. `$EDITOR` must be a terminal editor that stays in the foreground, such as nvim or vim; a wrapper script such as `code -w` is not supported (the tab would be taken for a bare shell and replaced). Pressing the button again switches to the tab while the editor is still running; if only a shell is left, a fresh tab replaces it.
 
 ## Herdr community
 

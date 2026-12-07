@@ -69,7 +69,7 @@ runner 的清單標題直接顯示 repo 代號（主 worktree 資料夾名），
 
 ### 環境變數的載入（ADR 0004）
 
-- 啟動時不再直接跑 `bash start.sh`，改成 `bash -c` 包一層：`set -a`，依序 source repo 層、指令層的 `env`（存在才載入），`set +a`，然後 `exec bash start.sh`。檔案路徑以參數傳入，不把值放進 argv。
+- 啟動時不再直接跑 `bash start.sh`，改成跑隨 mod 附帶的 `run-with-env.sh`（`bash run-with-env.sh <repo 層 env> <指令層 env> start.sh`）：`set -a`，依序 source repo 層、指令層的 `env`（存在才載入），`set +a`，然後 `exec bash start.sh`。檔案路徑以參數傳入，不把值放進 argv。
 - 包裝層一定要 exec 成啟動腳本，讓前景程序仍是腳本本身，`runner.pid` 的判斷不變（ADR 0001、0003）。
 - source 失敗時包裝層印出錯誤並以非零碼結束，這次執行顯示意外結束。
 - 停止流程（`stop-flow.sh`）呼叫停止腳本前，用同樣的方式載入兩層 `env`，載入的是停止當下的檔案內容。
@@ -95,6 +95,7 @@ runner 的清單標題直接顯示 repo 代號（主 worktree 資料夾名），
 ### 個人層 skill `home:runner-setup`
 
 - 偵測規則沿用 run-local-dev 的 `references/detection.md`：`MailServer:Type`、`AdminSecurity:CodeDelivery`、`Authentication:ExpiredMinutes` 與 launchSettings 的 `applicationUrl`。
+  - 與 detection.md 的差異（已決定接受）：skill 只讀 appsettings.Development.json 這三個鍵的「值」（用來決定 env 的預設值與註解寫出的可選值），不讀其他鍵；detection.md 只允許 `MailServer:Type` 讀 Development 檔，這裡放寬到三個鍵。
 - repo 層 `env` 寫原生變數（如 `MailServer__Type=1`）並以註解寫出可選值；host 的 port 寫在該指令的 `env`。
 - 啟動腳本的 http/https port 改成讀變數，以原值為預設（`${VAR:-7296}`），並用 `--urls` 傳給程式；佔用檢查讀同一個變數。SPA dev server 的 port 不改，仍做佔用檢查。
 - 重新設定時保留既有 `env` 的值，只補缺的變數與註解；寫入前照舊列出完整內容等使用者確認。

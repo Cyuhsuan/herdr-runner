@@ -133,6 +133,19 @@ test("a hc get that keeps failing is not taken for the process being gone", asyn
   }
 });
 
+test("stop.sh gets both env files as they are when the flow runs, and RUNNER_* from a file never win", async () => {
+  const w = world('echo "env $FROM_REPO $FROM_BOTH $RUNNER_COMMAND" >> "$STATE/log"; echo finished > "$STATE/t1.state"');
+  try {
+    writeFileSync(join(w.dir, "repo-env"), "FROM_REPO=r\nFROM_BOTH=repo\nRUNNER_COMMAND=from-file\n");
+    writeFileSync(join(w.dir, "command-env"), "FROM_BOTH=command\n");
+    const env = { RUNNER_ENV_REPO: join(w.dir, "repo-env"), RUNNER_ENV_COMMAND: join(w.dir, "command-env") };
+    assert.equal(await w.run(env).done, 0);
+    assert.ok(w.log().includes("env r command 10-db"));
+  } finally {
+    w.cleanup();
+  }
+});
+
 test("RUNNER_AFTER holds the flow back until that terminal has ended", async () => {
   const w = world("true");
   try {

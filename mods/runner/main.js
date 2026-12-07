@@ -3,10 +3,11 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { exec, hc, home, spaces, panes, focused, terminals, theme, checking, run, readTextFile, openOverlay, props, settings } from "herdr";
-import { readdir, exists } from "fs/promises";
+import { exec, hc, home, spaces, panes, focused, terminals, theme, checking, run, readTextFile, writeTextFile, openOverlay, closeOverlay, props, settings, shared, setShared } from "herdr";
+import { readdir, readFile, exists } from "fs/promises";
 import { createRunner, endResult, parseGitPaths, personalPluginEnabled, entryMode, setupAction } from "./core.js";
 
+const modDir = () => `${home()}/.config/herdr-app/mods/runner`;
 const GIT_READONLY_FLAGS = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
 // Waiting is cx.sleep, and a cx can't be kept, so each background task builds its own runner.
@@ -21,10 +22,14 @@ const makeRunner = (cx) => createRunner({
       return entries.filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => e.name);
     },
     exists: (path) => exists(path),
+    readText: async (path) => ((await exists(path)) ? readFile(path, "utf8") : null),
+    writeText: (path, text) => writeTextFile(path, text, null),
   },
   scriptsRoot: `${home()}/.config/runner`,
   // The stop flow runs in a background terminal started from this script, so it outlives the popup (the mod is copied whole).
-  stopFlowScript: `${home()}/.config/herdr-app/mods/runner/stop-flow.sh`,
+  // stop-flow.sh finds run-with-env.sh next to itself, so the mod's folder is named here only.
+  envWrapScript: `${modDir()}/run-with-env.sh`,
+  stopFlowScript: `${modDir()}/stop-flow.sh`,
 });
 
 // Where the current space is now: the focused terminal, then the space's terminals, then its folder.
@@ -67,6 +72,7 @@ export default class Runner extends View {
     this.busy = new Set(); // commands being started or stopped
     this.error = "";
     this.seen = "";
+    this.currentOpen = true; // the current repo's group is expanded on every open; only this session may collapse it
     if (checking()) return;
     cx.spawn(async (cx) => {
       try {
@@ -107,20 +113,22 @@ export default class Runner extends View {
     });
   }
 
-  act(name, verb, cx) {
-    if (this.busy.has(name) || this.busy.has("*")) return;
-    this.busy.add(name);
+  // `root` is set only on a removed row of another worktree: that run is stopped in its own worktree.
+  act(name, verb, cx, root) {
+    const key = root ? `${root}:${name}` : name;
+    if (this.busy.has(key) || this.busy.has("*")) return;
+    this.busy.add(key);
     this.error = "";
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await makeRunner(cx)[verb](this.ctx, name);
+        const r = await makeRunner(cx)[verb](root ? { ...this.ctx, root } : this.ctx, name);
         if (!r.ok) this.error = `${name}：${r.reason}${r.message ? `（${r.message}）` : ""}`;
         await this.reload(cx);
       } catch (e) {
         this.error = `${name}：${e.message}`;
       }
-      this.busy.delete(name);
+      this.busy.delete(key);
       cx.notify();
     });
   }
@@ -146,12 +154,12 @@ export default class Runner extends View {
   }
 
   // 看輸出: a running command is peeked at; an ended one opens its last screen in the output window.
-  viewOutput(name, cx) {
-    if (this.busy.has(name)) return;
+  viewOutput(name, cx, root) {
+    if (this.busy.has(root ? `${root}:${name}` : name)) return;
     this.error = "";
     cx.spawn(async (cx) => {
       try {
-        const r = await makeRunner(cx).viewOutput(this.ctx, name);
+        const r = await makeRunner(cx).viewOutput(root ? { ...this.ctx, root } : this.ctx, name);
         if (r.kind === "peek") run("terminal.peek", { terminal: r.terminal });
         else if (r.kind === "output") openOverlay({ mod: "runner", kind: "dialog", width: 760, height: 0.8, props: { view: "output", name, header: r.header, text: r.text } });
       } catch (e) {
@@ -169,6 +177,30 @@ export default class Runner extends View {
     run(a.name, a.args);
   }
 
+  // 編輯環境變數: the editor opens in this space's runner-env tab, then the popup closes so the keyboard goes to it.
+  editEnv(cx) {
+    const space = spaces().find((s) => s.active);
+    if (!space || this.busy.has("env")) return;
+    this.busy.add("env");
+    this.error = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let opened = false;
+      try {
+        const r = await makeRunner(cx).editEnv(this.ctx, { space, panes: panes() });
+        if (r.ok) {
+          for (const a of r.actions) run(a.name, a.args);
+          opened = true;
+        } else this.error = r.reason;
+      } catch (e) {
+        this.error = e.message;
+      }
+      this.busy.delete("env");
+      cx.notify();
+      if (opened) closeOverlay(props().overlay);
+    });
+  }
+
   openScriptDir(cx) {
     this.error = "";
     cx.spawn(async (cx) => {
@@ -179,7 +211,7 @@ export default class Runner extends View {
   }
 
   // Stops a run of another repo, using that run's own repo and worktree.
-  stopOther(o, cx) {
+  stopOther(repo, o, cx) {
     const key = `other-${o.terminal}`;
     if (this.busy.has(key) || this.busy.has("*")) return;
     this.busy.add(key);
@@ -187,11 +219,11 @@ export default class Runner extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await makeRunner(cx).stop({ repo: o.repo, root: o.root }, o.command);
-        if (!r.ok) this.error = `${o.repo}/${o.command}：${r.reason}`;
+        const r = await makeRunner(cx).stop({ repo, root: o.root }, o.command);
+        if (!r.ok) this.error = `${repo}/${o.command}：${r.reason}`;
         await this.reload(cx);
       } catch (e) {
-        this.error = `${o.repo}/${o.command}：${e.message}`;
+        this.error = `${repo}/${o.command}：${e.message}`;
       }
       this.busy.delete(key);
       cx.notify();
@@ -226,10 +258,11 @@ export default class Runner extends View {
 
   row(t, c) {
     const color = { running: t.done, stopped: t.dim, crashed: t.blocked, idle: t.muted, removed: t.blocked }[c.status];
-    const busy = this.busy.has(c.name) || this.busy.has("*");
+    const key = c.root ? `${c.root}:${c.name}` : c.name;
+    const busy = this.busy.has(key) || this.busy.has("*");
     const verb = c.actions.stop ? "stop" : "start";
     return h_flex()
-      .id(`row-${c.name}`)
+      .id(`row-${key}`)
       .items_center()
       .gap(8)
       .h(34)
@@ -238,9 +271,10 @@ export default class Runner extends View {
       .bg(t.raised)
       .child(div().size(8).flex_none().rounded(4).bg(color))
       .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.name))
+      .when(c.root, (el) => el.child(div().max_w(160).truncate().text_size(11).text_color(t.muted).child(c.root)))
       .child(div().text_size(12).text_color(color).child(statusText(c)))
-      .when(c.status !== "idle", (el) => el.child(this.button(t, `out-${c.name}`, "看輸出", (_e, cx) => this.viewOutput(c.name, cx))))
-      .child(this.button(t, `btn-${c.name}`, busy ? "…" : verb === "stop" ? "停止" : "啟動", (_e, cx) => this.act(c.name, verb, cx)));
+      .when(c.status !== "idle", (el) => el.child(this.button(t, `out-${key}`, "看輸出", (_e, cx) => this.viewOutput(c.name, cx, c.root))))
+      .child(this.button(t, `btn-${key}`, busy ? "…" : verb === "stop" ? "停止" : "啟動", (_e, cx) => this.act(c.name, verb, cx, c.root)));
   }
 
   bulkBar(t) {
@@ -250,19 +284,63 @@ export default class Runner extends View {
       .child(this.button(t, "stop-all", busy ? "…" : "全部停止", (_e, cx) => this.actAll("stop", cx)));
   }
 
-  othersSection(t) {
-    const others = this.view?.others ?? [];
-    if (!others.length) return null;
-    return v_flex().id("others").gap(6)
-      .child(div().text_size(12).text_color(t.muted).child("其他 repo 正在跑的執行"))
-      .children(others.map((o) => {
-        const key = `other-${o.terminal}`;
-        return h_flex().id(key).items_center().gap(8).h(34).px(8).rounded(6).bg(t.raised)
-          .child(div().size(8).flex_none().rounded(4).bg(t.done))
-          .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(`${o.repo} / ${o.command}`))
-          .child(div().max_w(160).truncate().text_size(11).text_color(t.muted).child(o.root))
-          .child(this.button(t, `btn-${key}`, this.busy.has(key) ? "…" : "停止", (_e, cx) => this.stopOther(o, cx)));
-      }));
+  // Other repos' collapsed state lives in shared() as a list of repo ids, so it survives closing the popup and restarting the App.
+  isOpen(g) {
+    if (g.current) return this.currentOpen;
+    return !(shared("runner.collapsed") ?? []).includes(g.repo);
+  }
+
+  toggleGroup(g) {
+    if (g.current) {
+      this.currentOpen = !this.currentOpen;
+      return;
+    }
+    const collapsed = shared("runner.collapsed") ?? [];
+    setShared("runner.collapsed", collapsed.includes(g.repo) ? collapsed.filter((r) => r !== g.repo) : [...collapsed, g.repo]);
+  }
+
+  // The group's title row: arrow, display name, running count. Clicking it folds or unfolds the group.
+  groupHeader(t, g, cx) {
+    return h_flex()
+      .id(`group-${g.repo}`)
+      .items_center()
+      .gap(6)
+      .h(28)
+      .cursor_pointer()
+      .on_click((_e, cx) => { this.toggleGroup(g); cx.notify(); })
+      .child(div().size(12).flex_none().text_size(11).text_color(t.muted).child(this.isOpen(g) ? "▾" : "▸"))
+      .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(15).text_color(t.foreground).child(g.displayName ?? g.repo))
+      .child(div().text_size(12).text_color(g.runningCount ? t.done : t.muted).child(`運作中 ${g.runningCount}`));
+  }
+
+  // The buttons on the current repo's edit bar.
+  editActions(t, entry) {
+    const actions = [];
+    if (entry.reconfigure) actions.push(this.button(t, "reconfigure", "重新設定", () => this.openSetup()));
+    if (entry.openFolder) actions.push(this.button(t, "open-folder", "開啟腳本資料夾", (_e, cx) => this.openScriptDir(cx)));
+    if (entry.openFolder) actions.push(this.button(t, "edit-env", this.busy.has("env") ? "…" : "編輯環境變數", (_e, cx) => this.editEnv(cx)));
+    return actions;
+  }
+
+  currentBody(t, g) {
+    const entry = entryMode({ configured: g.configured, pluginEnabled: this.pluginEnabled });
+    if (entry.mode === "setup") return v_flex().id("setup").gap(8).p(12).child(div().text_color(t.muted).child("這個 repo 還沒有設定指令")).child(h_flex().child(this.button(t, "setup", "初始設定", () => this.openSetup())));
+    if (entry.mode === "install-hint") return div().p(12).text_color(t.muted).child("請先在這個 repo 跑 `install-plugin.sh`");
+    return v_flex().id("commands").gap(6)
+      .child(h_flex().id("edit-bar").gap(8).children(this.editActions(t, entry)))
+      .child(this.bulkBar(t))
+      .children(g.commands.map((c) => (c.conflict ? this.conflictRow(t, c) : this.row(t, c))));
+  }
+
+  otherBody(t, g) {
+    return v_flex().id(`runs-${g.repo}`).gap(6).children(g.runs.map((o) => {
+      const key = `other-${o.terminal}`;
+      return h_flex().id(key).items_center().gap(8).h(34).px(8).rounded(6).bg(t.raised)
+        .child(div().size(8).flex_none().rounded(4).bg(t.done))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(o.command))
+        .child(div().max_w(160).truncate().text_size(11).text_color(t.muted).child(o.root))
+        .child(this.button(t, `btn-${key}`, this.busy.has(key) ? "…" : "停止", (_e, cx) => this.stopOther(g.repo, o, cx)));
+    }));
   }
 
   // The command is running in another worktree: say which, and offer to stop that one and start this one.
@@ -282,21 +360,13 @@ export default class Runner extends View {
       );
   }
 
-  body(t) {
+  body(t, cx) {
     if (this.phase === "loading") return div().p(12).text_color(t.muted).child("讀取中…");
     if (this.phase === "message") return div().p(12).text_color(t.muted).child(this.message);
-    const entry = entryMode({ configured: this.view.configured, pluginEnabled: this.pluginEnabled });
-    let mine;
-    if (entry.mode === "setup") mine = v_flex().id("setup").gap(8).p(12).child(div().text_color(t.muted).child("這個 repo 還沒有設定指令")).child(h_flex().child(this.button(t, "setup", "初始設定", () => this.openSetup())));
-    else if (entry.mode === "install-hint") mine = div().p(12).text_color(t.muted).child("請先在這個 repo 跑 `install-plugin.sh`");
-    else
-      mine = v_flex().id("commands").gap(6)
-        .child(h_flex().id("edit-bar").gap(8)
-          .when(entry.reconfigure, (el) => el.child(this.button(t, "reconfigure", "重新設定", () => this.openSetup())))
-          .when(entry.openFolder, (el) => el.child(this.button(t, "open-folder", "開啟腳本資料夾", (_e, cx) => this.openScriptDir(cx)))))
-        .child(this.bulkBar(t))
-        .children(this.view.commands.map((c) => (c.conflict ? this.conflictRow(t, c) : this.row(t, c))));
-    return v_flex().id("body").gap(10).child(mine).children([this.othersSection(t)].filter(Boolean));
+    return v_flex().id("body").gap(10).children(this.view.groups.map((g) =>
+      v_flex().id(`g-${g.repo}`).gap(6)
+        .child(this.groupHeader(t, g, cx))
+        .when(this.isOpen(g), (el) => el.child(g.current ? this.currentBody(t, g) : this.otherBody(t, g)))));
   }
 
   render(cx) {
@@ -312,8 +382,7 @@ export default class Runner extends View {
       .rounded(8)
       .bg(t.popover)
       .text_size(13)
-      .child(div().text_size(15).font_semibold().text_color(t.foreground).child(this.view?.repo ?? this.ctx?.repo ?? "Runner"))
-      .child(this.body(t))
+      .child(this.body(t, cx))
       .when(Boolean(this.error), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.error)));
   }
 }

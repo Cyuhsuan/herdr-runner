@@ -2,29 +2,37 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createRunner, endResult, projectFromCommonDir, parseGitPaths, runningCount, personalPluginEnabled, entryMode, setupAction } from "../mods/runner/core.js";
 import { makeWorld, SCRIPTS } from "./fake-world.js";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const ROOT = "/work/api";
 const ctx = { repo: "api", root: ROOT };
 const STOP_FLOW = "/mod/stop-flow.sh";
-const runner = (w) => createRunner({ hc: w.hc, exec: w.exec, files: w.files, sleep: w.sleep, scriptsRoot: SCRIPTS, stopFlowScript: STOP_FLOW });
+const ENV_WRAP = "/mod/run-with-env.sh";
+const runner = (w) => createRunner({ hc: w.hc, exec: w.exec, files: w.files, sleep: w.sleep, scriptsRoot: SCRIPTS, stopFlowScript: STOP_FLOW, envWrapScript: ENV_WRAP });
 const labelled = (w, command, extra = {}, over = {}) =>
   w.add({ labels: { "runner.repo": "api", "runner.command": command, "runner.root": ROOT, ...extra }, ...over });
 
+// The current repo's group, first in the view model.
+const current = async (w) => (await runner(w).list(ctx)).groups[0];
+
 test("a repo without a script folder is unconfigured", async () => {
   const w = makeWorld();
-  const view = await runner(w).list(ctx);
+  const view = await current(w);
   assert.equal(view.configured, false);
   assert.deepEqual(view.commands, []);
 });
 
 test("a script folder with no command folders is unconfigured", async () => {
   const w = makeWorld({ folders: { api: [] } });
-  assert.equal((await runner(w).list(ctx)).configured, false);
+  assert.equal((await current(w)).configured, false);
 });
 
 test("commands are listed sorted by folder name, numeric prefixes in numeric order", async () => {
   const w = makeWorld({ folders: { api: ["20-api", "5-db", "100-web"] } });
-  const view = await runner(w).list(ctx);
+  const view = await current(w);
   assert.equal(view.repo, "api");
   assert.equal(view.configured, true);
   assert.deepEqual(view.commands.map((c) => c.name), ["5-db", "20-api", "100-web"]);
@@ -32,7 +40,7 @@ test("commands are listed sorted by folder name, numeric prefixes in numeric ord
 
 test("a command that was never started is idle and can be started", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
-  const [c] = (await runner(w).list(ctx)).commands;
+  const [c] = (await current(w)).commands;
   assert.equal(c.status, "idle");
   assert.deepEqual(c.actions, { start: true, stop: false });
 });
@@ -40,7 +48,7 @@ test("a command that was never started is idle and can be started", async () => 
 test("a live terminal whose foreground pid matches runner.pid is running and can be stopped", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55 });
-  const [c] = (await runner(w).list(ctx)).commands;
+  const [c] = (await current(w)).commands;
   assert.equal(c.status, "running");
   assert.deepEqual(c.actions, { start: false, stop: true });
 });
@@ -48,7 +56,7 @@ test("a live terminal whose foreground pid matches runner.pid is running and can
 test("a live terminal whose foreground pid differs from runner.pid counts as ended", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55, fgPid: 999 });
-  const [c] = (await runner(w).list(ctx)).commands;
+  const [c] = (await current(w)).commands;
   assert.equal(c.status, "crashed");
 });
 
@@ -57,7 +65,7 @@ test("a finished terminal with runner.stopping is stopped whatever its exit code
     const w = makeWorld({ folders: { api: ["10-db"] } });
     const t = labelled(w, "10-db", { "runner.pid": "55", "runner.stopping": "1" });
     w.finish(t, over);
-    const [c] = (await runner(w).list(ctx)).commands;
+    const [c] = (await current(w)).commands;
     assert.equal(c.status, "stopped", JSON.stringify(over));
   }
 });
@@ -66,7 +74,7 @@ test("a finished terminal without runner.stopping is crashed and carries its exi
   const w = makeWorld({ folders: { api: ["10-db", "20-api"] } });
   w.finish(labelled(w, "10-db", { "runner.pid": "55" }), { exit_code: 3 });
   w.finish(labelled(w, "20-api", { "runner.pid": "56" }), { exit_code: null, signal: 9 });
-  const [a, b] = (await runner(w).list(ctx)).commands;
+  const [a, b] = (await current(w)).commands;
   assert.deepEqual([a.status, a.exitCode, a.signal], ["crashed", 3, null]);
   assert.deepEqual([b.status, b.exitCode, b.signal], ["crashed", null, 9]);
 });
@@ -76,7 +84,7 @@ test("terminals of other worktrees or other repos are not shown on this command"
   labelled(w, "10-db", { "runner.root": "/work/api-wt2", "runner.pid": "5" }, { pid: 5 });
   labelled(w, "10-db", { "runner.repo": "web", "runner.pid": "6" }, { pid: 6 });
   w.add({ labels: {} }); // somebody's own terminal
-  const [c] = (await runner(w).list(ctx)).commands;
+  const [c] = (await current(w)).commands;
   assert.equal(c.status, "idle");
 });
 
@@ -100,7 +108,8 @@ test("start opens a background hc terminal running bash start.sh from the worktr
   const [run] = hcCalls(w, "run");
   assert.deepEqual(run.slice(0, 6), ["hc", "run", "--bg", "--no-parent", "--no-notify", "--json"]);
   assert.equal(run[run.indexOf("--cwd") + 1], ROOT);
-  assert.deepEqual(run.slice(run.indexOf("--") + 1), ["bash", `${SCRIPTS}/api/10-db/start.sh`]);
+  // The wrapper gets only file paths (repo env, command env, start.sh), never a value.
+  assert.deepEqual(run.slice(run.indexOf("--") + 1), ["bash", ENV_WRAP, `${SCRIPTS}/api/env`, `${SCRIPTS}/api/10-db/env`, `${SCRIPTS}/api/10-db/start.sh`]);
   const labels = run.filter((_, i) => run[i - 1] === "--label");
   assert.deepEqual(labels, ["runner.repo=api", "runner.command=10-db", `runner.root=${ROOT}`]);
 });
@@ -111,7 +120,7 @@ test("start adds runner.pid after the run, from the terminal's pid", async () =>
   const t = w.terminals.get(r.terminal);
   assert.equal(t.labels["runner.pid"], String(t.pid));
   assert.deepEqual(verbsOf(w), ["run", "get", "label"]);
-  assert.equal((await runner(w).list(ctx)).commands[0].status, "running");
+  assert.equal((await current(w)).commands[0].status, "running");
 });
 
 test("start removes the previous finished run of the same command and worktree, and leaves other worktrees' alone", async () => {
@@ -162,6 +171,8 @@ test("stop labels the terminal runner.stopping, then hands the whole flow to a b
     RUNNER_REPO: "api",
     RUNNER_COMMAND: "10-db",
     RUNNER_STOP_SCRIPT: `${SCRIPTS}/api/10-db/stop.sh`,
+    RUNNER_ENV_REPO: `${SCRIPTS}/api/env`,
+    RUNNER_ENV_COMMAND: `${SCRIPTS}/api/10-db/env`,
   });
   assert.deepEqual(s.argv.slice(-2), ["bash", STOP_FLOW]);
   assert.equal(s.cwd, ROOT);
@@ -177,7 +188,7 @@ test("the stop flow's terminal is a background one with no parent and no runner 
   assert.equal(run.includes("--label"), false);
   const view = await runner(w).list(ctx);
   assert.equal(view.runningTotal, 0);
-  assert.equal(view.others.length, 0);
+  assert.equal((await runner(w).list(ctx)).groups.length, 1);
 });
 
 test("stop waits, polling the terminal, until the background flow has ended the process", async () => {
@@ -209,7 +220,7 @@ test("the command shows stopped after the flow ended it, whatever signal it ende
   const w = makeWorld({ folders: { api: ["10-db"] } });
   running(w);
   await runner(w).stop(ctx, "10-db");
-  const [c] = (await runner(w).list(ctx)).commands;
+  const [c] = (await current(w)).commands;
   assert.deepEqual([c.status, c.signal, c.exitCode], ["stopped", 2, null]);
 });
 
@@ -235,7 +246,7 @@ test("when the background flow cannot be started, the stopping label is taken ba
   const r = await runner(w).stop(ctx, "10-db");
   assert.deepEqual([r.ok, r.reason], [false, "stop-failed"]);
   assert.equal(t.labels["runner.stopping"], undefined);
-  assert.equal((await runner(w).list(ctx)).commands[0].status, "running");
+  assert.equal((await current(w)).commands[0].status, "running");
 });
 
 test("when the stop flow script is missing, nothing is labelled", async () => {
@@ -306,20 +317,22 @@ test("the view model lists running runs of other repos with repo, command and ro
   labelled(w, "1-db");
   const t = other(w, "shop", "5-web");
   other(w, "shop", "6-old", { state: "finished" });
-  const view = await runner(w).list(ctx);
-  assert.deepEqual(view.others, [{ repo: "shop", command: "5-web", root: "/work/shop", terminal: t.address }]);
+  const [, shop, ...rest] = (await runner(w).list(ctx)).groups;
+  assert.equal(rest.length, 0);
+  assert.deepEqual(shop, { repo: "shop", displayName: "shop", current: false, runningCount: 1, runs: [{ command: "5-web", root: "/work/shop", terminal: t.address }] });
 });
 
 test("other repos are listed even when this repo is unconfigured, and can be stopped", async () => {
   const w = makeWorld();
   const t = other(w, "shop", "5-web");
   const r = runner(w);
-  const [o] = (await r.list(ctx)).others;
+  const [, { runs: [o], repo }] = (await r.list(ctx)).groups;
+  o.repo = repo;
   assert.equal(o.command, "5-web");
   const res = await r.stop({ repo: o.repo, root: o.root }, o.command);
   assert.equal(res.ok, true);
   assert.equal(w.terminals.get(t.address).state, "finished");
-  assert.deepEqual((await r.list(ctx)).others, []);
+  assert.equal((await r.list(ctx)).groups.length, 1);
 });
 
 test("the running total counts live runner terminals of every repo, not finished, mismatched-pid or unlabelled ones", async () => {
@@ -366,7 +379,7 @@ test("start is refused while another worktree of the repo runs the same command,
 test("the view model names the conflicting worktree on a command that is not running here", async () => {
   const w = makeWorld({ folders: { api: ["10-db", "20-api"] } });
   const other = otherRunning(w);
-  const [a, b] = (await runner(w).list(ctx)).commands;
+  const [a, b] = (await current(w)).commands;
   assert.deepEqual(a.conflict, { root: WT2, terminal: other.address });
   assert.equal(b.conflict, null);
 });
@@ -376,7 +389,7 @@ test("another worktree's finished run, another command, or another repo is no co
   w.finish(otherRunning(w), { exit_code: 1 });
   otherRunning(w, "20-api");
   labelled(w, "10-db", { "runner.repo": "web", "runner.root": "/work/web", "runner.pid": "8" }, { pid: 8 });
-  const [a] = (await runner(w).list(ctx)).commands;
+  const [a] = (await current(w)).commands;
   assert.equal(a.conflict, null);
   assert.equal((await runner(w).start(ctx, "10-db")).ok, true);
 });
@@ -392,7 +405,7 @@ test("stopThenStart finishes the other worktree's stop flow before it starts thi
   const runs = hcCalls(w, "run");
   assert.equal(runs.length, 2);
   assert.equal(runs[1].at(-1), `${SCRIPTS}/api/10-db/start.sh`);
-  const [c] = (await runner(w).list(ctx)).commands;
+  const [c] = (await current(w)).commands;
   assert.deepEqual([c.status, c.conflict], ["running", null]);
 });
 
@@ -443,20 +456,20 @@ test("a brand new runner with no earlier state lists running runs from hc alone"
   const w = makeWorld({ folders: { api: ["10-db", "20-api"] } });
   labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55 });
   labelled(w, "20-api", { "runner.pid": "66" }, { pid: 66 });
-  const view = await runner(w).list(ctx);
+  const view = await current(w);
   assert.deepEqual(view.commands.map((c) => c.status), ["running", "running"]);
 });
 
 test("kept as a tab and now a shell with another pid: stopped if it was stopping", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   labelled(w, "10-db", { "runner.pid": "55", "runner.stopping": "1" }, { pid: 55, fgPid: 777 });
-  assert.equal((await runner(w).list(ctx)).commands[0].status, "stopped");
+  assert.equal((await current(w)).commands[0].status, "stopped");
 });
 
 test("kept as a tab and now a shell, without runner.stopping, is crashed and not running", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55, fgPid: 777 });
-  const [c] = (await runner(w).list(ctx)).commands;
+  const [c] = (await current(w)).commands;
   assert.equal(c.status, "crashed");
   assert.deepEqual(c.actions, { start: true, stop: false });
 });
@@ -465,14 +478,14 @@ test("a terminal that no longer exists leaves no running row", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   const t = labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55 });
   w.terminals.delete(t.address);
-  assert.equal((await runner(w).list(ctx)).commands[0].status, "idle");
+  assert.equal((await current(w)).commands[0].status, "idle");
 });
 
 test("a deleted command folder with a live run shows removed and can still be stopped", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55 });
   labelled(w, "20-gone", { "runner.pid": "66" }, { pid: 66 });
-  const view = await runner(w).list(ctx);
+  const view = await current(w);
   assert.deepEqual(view.commands.map((c) => [c.name, c.status]), [["10-db", "running"], ["20-gone", "removed"]]);
   assert.deepEqual(view.commands[1].actions, { start: false, stop: true });
 });
@@ -480,7 +493,7 @@ test("a deleted command folder with a live run shows removed and can still be st
 test("a deleted command folder with only a finished run is not listed", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   w.finish(labelled(w, "20-gone", { "runner.pid": "66" }), { exit_code: 0 });
-  assert.deepEqual((await runner(w).list(ctx)).commands.map((c) => c.name), ["10-db"]);
+  assert.deepEqual((await current(w)).commands.map((c) => c.name), ["10-db"]);
 });
 
 test("stopping a removed command hands off no stop script, even if a stale file is reachable", async () => {
@@ -496,7 +509,7 @@ test("stopping a removed command hands off no stop script, even if a stale file 
 test("every command folder removed but a run still alive: still configured, with the removed row", async () => {
   const w = makeWorld({ folders: { api: [] } });
   labelled(w, "20-gone", { "runner.pid": "66" }, { pid: 66 });
-  const view = await runner(w).list(ctx);
+  const view = await current(w);
   assert.equal(view.configured, true);
   assert.equal(view.commands[0].status, "removed");
 });
@@ -563,7 +576,7 @@ test("an old live shell left by keep-as-tab does not hide the newest run of the 
   const shell = labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55, fgPid: 777, screen: "$ " });
   const newer = labelled(w, "10-db", { "runner.pid": "66", "runner.stopping": "1" }, { screen: "server log" });
   newer.finish();
-  const [c] = (await runner(w).list(ctx)).commands;
+  const [c] = (await current(w)).commands;
   assert.deepEqual([c.status, c.terminal, c.signal], ["stopped", newer.address, 2]);
   const out = await runner(w).viewOutput(ctx, "10-db");
   assert.equal(out.terminal, newer.address);
@@ -574,7 +587,7 @@ test("a running run wins over a newer finished one", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   const live = running(w);
   labelled(w, "10-db", {}, { screen: "x" }).finish({ exit_code: 1 });
-  const [c] = (await runner(w).list(ctx)).commands;
+  const [c] = (await current(w)).commands;
   assert.deepEqual([c.status, c.terminal], ["running", live.address]);
 });
 
@@ -594,4 +607,272 @@ test("endResult words an exit code, else a signal, else neither, the same everyw
   assert.equal(endResult(null, 2), "訊號 2（無結束碼）");
   assert.equal(endResult(null, null), "無結束碼");
   assert.equal(endResult(0, 2), "結束碼 0");
+});
+
+test("the display name is the first line of the repo's name file, trimmed", async () => {
+  const w = makeWorld({ folders: { api: ["1-db"] } });
+  w.texts[`${SCRIPTS}/api/name`] = "  Reno  \nsecond line\n";
+  assert.equal((await current(w)).displayName, "Reno");
+});
+
+test("a missing or blank name file falls back to the repo id", async () => {
+  const w = makeWorld({ folders: { api: ["1-db"] } });
+  assert.equal((await current(w)).displayName, "api");
+  w.texts[`${SCRIPTS}/api/name`] = "  \n";
+  assert.equal((await current(w)).displayName, "api");
+});
+
+test("an unconfigured repo still carries its display name", async () => {
+  const w = makeWorld();
+  w.texts[`${SCRIPTS}/api/name`] = "Reno";
+  assert.equal((await current(w)).displayName, "Reno");
+});
+
+test("runs of other repos carry each repo's own display name", async () => {
+  const w = makeWorld({ folders: { api: ["1-db"] } });
+  w.texts[`${SCRIPTS}/shop/name`] = "Shop";
+  other(w, "shop", "5-web");
+  other(w, "blog", "2-web");
+  const view = await runner(w).list(ctx);
+  assert.deepEqual(view.groups.slice(1).map((g) => [g.repo, g.displayName]).sort(), [["blog", "blog"], ["shop", "Shop"]]);
+});
+
+test("the name file is a file, so it is not a command", async () => {
+  const w = makeWorld({ folders: { api: ["1-db"] } });
+  w.texts[`${SCRIPTS}/api/name`] = "Reno";
+  const view = await current(w);
+  assert.deepEqual(view.commands.map((c) => c.name), ["1-db"]);
+});
+
+test("the current repo's group comes first, the other repos follow, newest run first", async () => {
+  const w = makeWorld({ folders: { api: ["1-db"] } });
+  other(w, "blog", "2-web");
+  other(w, "shop", "5-web");
+  labelled(w, "1-db");
+  other(w, "blog", "3-api");
+  const groups = (await runner(w).list(ctx)).groups;
+  assert.deepEqual(groups.map((g) => [g.repo, g.current]), [["api", true], ["blog", false], ["shop", false]]);
+  assert.deepEqual(groups[1].runs.map((x) => x.command), ["3-api", "2-web"]);
+});
+
+test("another repo's group holds only running runs: no commands, no ended runs, and none when nothing runs", async () => {
+  const w = makeWorld({ folders: { api: ["1-db"], shop: ["5-web", "6-old"] } });
+  other(w, "shop", "5-web");
+  other(w, "shop", "6-old", { state: "finished" });
+  other(w, "blog", "2-web", { state: "finished" });
+  const groups = (await runner(w).list(ctx)).groups;
+  assert.deepEqual(groups.map((g) => g.repo), ["api", "shop"]);
+  assert.equal("commands" in groups[1], false);
+  assert.deepEqual(groups[1].runs.map((x) => x.command), ["5-web"]);
+});
+
+test("each group carries its running count, and the running total still counts every repo", async () => {
+  const w = makeWorld({ folders: { api: ["1-db", "2-web", "3-idle"] } });
+  labelled(w, "1-db");
+  labelled(w, "2-web");
+  labelled(w, "9-old", {}, { state: "finished" });
+  other(w, "shop", "5-web");
+  other(w, "shop", "6-web");
+  other(w, "shop", "7-web", { state: "finished" });
+  const view = await runner(w).list(ctx);
+  assert.deepEqual(view.groups.map((g) => [g.repo, g.runningCount]), [["api", 2], ["shop", 2]]);
+  assert.equal(view.runningTotal, 4);
+});
+
+test("an unconfigured current repo is still the first group, with no commands, before the other repos", async () => {
+  const w = makeWorld();
+  other(w, "shop", "5-web");
+  const groups = (await runner(w).list(ctx)).groups;
+  assert.deepEqual(groups.map((g) => [g.repo, g.configured ?? null]), [["api", false], ["shop", null]]);
+  assert.deepEqual(groups[0].commands, []);
+  assert.equal(groups[0].runningCount, 0);
+});
+
+test("the current group keeps the removed-command row and its running count", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  labelled(w, "10-db");
+  labelled(w, "20-gone");
+  const g = await current(w);
+  assert.deepEqual(g.commands.map((c) => [c.name, c.status]), [["10-db", "running"], ["20-gone", "removed"]]);
+  assert.equal(g.runningCount, 2);
+});
+
+// --- review fix: removed commands of other worktrees ---
+
+test("a removed command still running in another worktree is listed with that worktree's path, and the count matches the rows", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  labelled(w, "20-gone", { "runner.root": WT2, "runner.pid": "66" }, { pid: 66 });
+  const g = await current(w);
+  assert.deepEqual(g.commands.map((c) => [c.name, c.status, c.root ?? null]), [["10-db", "idle", null], ["20-gone", "removed", WT2]]);
+  assert.deepEqual(g.commands[1].actions, { start: false, stop: true });
+  assert.equal(g.runningCount, g.commands.filter((c) => c.status === "running" || c.status === "removed").length);
+});
+
+test("every command folder removed, the only run in another worktree: the group is still configured with that row", async () => {
+  const w = makeWorld({ folders: { api: [] } });
+  labelled(w, "20-gone", { "runner.root": WT2, "runner.pid": "66" }, { pid: 66 });
+  const g = await current(w);
+  assert.equal(g.configured, true);
+  assert.equal(g.runningCount, 1);
+  assert.equal(g.commands[0].root, WT2);
+});
+
+test("a removed command running in two worktrees gets one row each", async () => {
+  const w = makeWorld({ folders: { api: [] } });
+  labelled(w, "20-gone", { "runner.pid": "66" }, { pid: 66 });
+  labelled(w, "20-gone", { "runner.root": WT2, "runner.pid": "67" }, { pid: 67 });
+  const g = await current(w);
+  assert.deepEqual(g.commands.map((c) => c.root ?? null), [null, WT2]);
+  assert.equal(g.runningCount, 2);
+});
+
+test("stopping the other worktree's removed run uses that worktree's root and no stop script", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  const t = labelled(w, "20-gone", { "runner.root": WT2, "runner.pid": "66" }, { pid: 66 });
+  const row = (await current(w)).commands.find((c) => c.name === "20-gone");
+  const r = await runner(w).stop({ repo: "api", root: row.root }, row.name);
+  assert.equal(r.ok, true);
+  assert.equal(w.stoppers[0].env.RUNNER_ROOT, WT2);
+  assert.equal(w.stoppers[0].env.RUNNER_STOP_SCRIPT, "");
+  assert.equal(w.terminals.get(t.address).state, "finished");
+});
+
+// --- edit env (groups-env ticket 04) ---
+
+const ENV_FILE = `${SCRIPTS}/api/env`;
+const SPACE = (tabs) => ({ id: "s1", tabs });
+const envTab = { id: "tb", named: true, name: "runner-env" };
+// The login shell is the user's own when it is sh, bash or zsh; anything else (fish, tcsh, csh) is only asked for the login
+// environment through /bin/zsh (else /bin/sh), and the editor is started by that shell's POSIX `eval`.
+const EDITOR_SCRIPT =
+  's=${SHELL:-/bin/sh}; case "${s##*/}" in sh|bash|zsh) ;; *) s=/bin/zsh; [ -x "$s" ] || s=/bin/sh ;; esac; ' +
+  'exec "$s" -lc \'eval "exec $0 \\"\\$1\\""\' "$1" "$2"';
+const editorArgv = (editor) => ["sh", "-c", EDITOR_SCRIPT, "sh", editor, ENV_FILE];
+const tabNew = (editor) => ({
+  name: "tab.new",
+  args: { name: "runner-env", space: "s1", folder: `${SCRIPTS}/api`, argv: editorArgv(editor) },
+});
+const none = { space: SPACE([]), panes: [] };
+
+test("editEnv writes a comment-only repo env file when none exists, and leaves an existing one alone", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  await runner(w).editEnv(ctx, none);
+  const text = w.texts[ENV_FILE];
+  assert.ok(text.split("\n").filter(Boolean).every((l) => l.startsWith("#")), "only comments");
+  assert.match(text, /KEY=VALUE/);
+  w.texts[ENV_FILE] = "FOO=1\n";
+  await runner(w).editEnv(ctx, none);
+  assert.equal(w.texts[ENV_FILE], "FOO=1\n");
+});
+
+test("editEnv picks the login $EDITOR, else nvim, else opens Finder with a 找不到 nvim hint", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  w.login = { editor: "code -w", nvim: "/opt/homebrew/bin/nvim" };
+  assert.deepEqual(await runner(w).editEnv(ctx, none), { ok: true, actions: [tabNew("code -w")] });
+  w.login = { editor: "", nvim: "/opt/homebrew/bin/nvim" };
+  assert.deepEqual((await runner(w).editEnv(ctx, none)).actions, [tabNew("nvim")]);
+  w.login = { editor: "", nvim: "" };
+  const before = w.calls.length;
+  const r = await runner(w).editEnv(ctx, none);
+  assert.deepEqual(r, { ok: false, reason: "找不到 nvim" });
+  assert.deepEqual(w.calls.slice(before).filter((c) => c[0] === "exec" && c[1] === "open"), [["exec", "open", `${SCRIPTS}/api`]]);
+});
+
+test("editEnv: a runner-env tab whose editor is still running is switched to", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  const t = w.add({});
+  t.fgName = "nvim";
+  const r = await runner(w).editEnv(ctx, { space: SPACE([envTab]), panes: [{ tab: "tb", terminal: t.address }] });
+  assert.deepEqual(r, { ok: true, actions: [{ name: "tab.select", args: { id: "tb" } }] });
+});
+
+test("editEnv: a runner-env tab left with only a shell or a finished terminal is replaced by a new one", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  const shell = w.add({});
+  shell.fgName = "-zsh";
+  const replaced = [tabNew("nvim"), { name: "tab.close", args: { id: "tb", confirmed: true } }];
+  const r = await runner(w).editEnv(ctx, { space: SPACE([envTab]), panes: [{ tab: "tb", terminal: shell.address }] });
+  assert.deepEqual(r.actions, replaced);
+  shell.finish({ exit_code: 0, signal: null, reason: "exited" });
+  const r2 = await runner(w).editEnv(ctx, { space: SPACE([envTab]), panes: [{ tab: "tb", terminal: shell.address }] });
+  assert.deepEqual(r2.actions, replaced);
+});
+
+test("the editor argv really opens the env file with the login shell's $EDITOR", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const argv = editorArgv("echo opened");
+  const out = execFileSync(argv[0], argv.slice(1), { env: { ...process.env, SHELL: "/bin/sh" }, encoding: "utf8" });
+  assert.equal(out.trim(), `opened ${ENV_FILE}`);
+});
+
+// --- review fixes: the editor under shells that are not POSIX, rc noise, a failed foreground query ---
+
+// A runner whose exec really runs `sh -c`, in an environment we choose, to see what the login-shell lookup reports.
+const realLookupRunner = (w, env) =>
+  createRunner({
+    hc: w.hc,
+    exec: async (c, a) => {
+      if (c !== "sh") return w.exec(c, a);
+      const r = spawnSync(c, a, { env, encoding: "utf8" });
+      return { code: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+    },
+    files: w.files,
+    sleep: w.sleep,
+    scriptsRoot: SCRIPTS,
+    stopFlowScript: STOP_FLOW,
+    envWrapScript: ENV_WRAP,
+  });
+
+test("the editor argv opens the file even when the login shell is tcsh (or a fish that is not there)", () => {
+  const argv = editorArgv("echo opened");
+  for (const SHELL of ["/bin/tcsh", "/bin/csh", "/nonexistent/fish"]) {
+    const home = mkdtempSync(join(tmpdir(), "login-"));
+    try {
+      const out = execFileSync(argv[0], argv.slice(1), { env: { PATH: process.env.PATH, HOME: home, SHELL }, encoding: "utf8" });
+      assert.equal(out.trim(), `opened ${ENV_FILE}`, SHELL);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
+
+test("the login lookup finds $EDITOR under tcsh as well", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  const home = mkdtempSync(join(tmpdir(), "login-"));
+  try {
+    const r = await realLookupRunner(w, { PATH: process.env.PATH, HOME: home, SHELL: "/bin/tcsh", EDITOR: "code -w" }).editEnv(ctx, none);
+    assert.equal(r.actions[0].args.argv[4], "code -w");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("rc output without a trailing newline does not hide $EDITOR", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  const home = mkdtempSync(join(tmpdir(), "login-"));
+  try {
+    writeFileSync(join(home, ".zprofile"), 'printf "hi"\nexport EDITOR="code -w"\n');
+    const r = await realLookupRunner(w, { PATH: process.env.PATH, HOME: home, ZDOTDIR: home, SHELL: "/bin/zsh" }).editEnv(ctx, none);
+    assert.equal(r.actions[0].args.argv[4], "code -w");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("editEnv: when hc cannot tell what the runner-env tab runs, it switches to the tab instead of closing it", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  const t = w.add({});
+  t.fgName = "nvim";
+  w.getFailures = 1;
+  const r = await runner(w).editEnv(ctx, { space: SPACE([envTab]), panes: [{ tab: "tb", terminal: t.address }] });
+  assert.deepEqual(r, { ok: true, actions: [{ name: "tab.select", args: { id: "tb" } }] });
+});
+
+test("the env template says the file is bash, and which run reads which values", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  await runner(w).editEnv(ctx, none);
+  const text = w.texts[ENV_FILE];
+  assert.match(text, /bash/);
+  assert.match(text, /單引號/);
+  assert.match(text, /啟動腳本讀啟動時的值，停止腳本讀停止當下的值/);
 });

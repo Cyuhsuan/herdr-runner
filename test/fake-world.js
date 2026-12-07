@@ -12,6 +12,7 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
     terminals: new Map(),
     nextId: 1,
     folders, // repo -> [command folder names]
+    texts: {}, // absolute path -> file text (e.g. a repo's `name` file)
     scripts: new Set(), // absolute paths of existing scripts
     stopFlow, // (env, target terminal) => void, runs when the stop flow's background terminal is started
     stoppers: [], // { env, argv, cwd, address } for every stop flow handed off
@@ -19,6 +20,7 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
     pidLag: 0, // `hc get` leaves out `pid` this many times (a run still spawning)
     getFailures: 0, // `hc get` fails (not JSON, exit 1) this many times
     connectResult: null, // replaces the answer of `hc connect`, to simulate it failing
+    login: { editor: "", nvim: "/opt/homebrew/bin/nvim" }, // what the login shell reports for $EDITOR and `command -v nvim`
     onSleep: null, // (ms) => void
   };
   w.scripts.add("/mod/stop-flow.sh"); // the stop flow script shipped with the mod
@@ -36,7 +38,7 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
     labels: { ...t.labels },
     state: t.state,
     pid: t.pid,
-    foreground: t.state === "live" ? { pid: t.fgPid ?? t.pid, name: "bash" } : undefined,
+    foreground: t.state === "live" ? { pid: t.fgPid ?? t.pid, name: t.fgName ?? "bash" } : undefined,
     exit_code: t.exit_code ?? null,
     signal: t.signal ?? null,
     reason: t.reason ?? null,
@@ -108,6 +110,11 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
 
   w.exec = async (command, args) => {
     w.calls.push(["exec", command, ...args]);
+    if (command === "sh" && args[1].includes("EDITOR=")) {
+      // the login-shell lookup of $EDITOR and nvim
+      const lines = [`EDITOR=${w.login.editor ?? ""}`, `NVIM=${w.login.nvim ?? ""}`];
+      return { code: 0, stdout: `rc noise\n${lines.join("\n")}\n`, stderr: "" };
+    }
     if (command === "sh") {
       if (w.connectResult) return w.connectResult;
       // `hc connect` with a terminal.list request: every terminal as a full object
@@ -121,6 +128,11 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
   w.files = {
     listDirs: async (path) => w.folders[path.slice(SCRIPTS.length + 1)] ?? null,
     exists: async (path) => w.scripts.has(path),
+    readText: async (path) => w.texts[path] ?? null,
+    writeText: async (path, text) => {
+      w.texts[path] = text;
+      w.scripts.add(path);
+    },
   };
   w.sleeps = [];
   w.sleep = async (ms) => {

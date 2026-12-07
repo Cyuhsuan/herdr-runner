@@ -51,6 +51,24 @@ export function setupAction(space, root) {
   return { name: "tab.new", args: { name: "runner-setup", space: space.id, folder: root, argv: ["claude"], task: "/home:runner-setup" } };
 }
 
+const ENV_TEMPLATE = `# 這個 repo 所有指令共用的環境變數，啟動與停止腳本都會載入。
+# 格式：每行一個 KEY=VALUE，# 開頭是註解。
+# 這個檔案是 bash 語法：值含空白或 ; & | $ < > ( ) # 時要用單引號括起來，例如 KEY='a;b c'。
+# 覆寫順序：這份先載入，指令資料夾裡的 env 後載入、同名時蓋過這份；RUNNER_* 一律以 runner 為準。
+# 啟動腳本讀啟動時的值，停止腳本讀停止當下的值；改了之後，正在跑的執行要停止再啟動才用新值。
+# 檔案寫錯時，這次啟動會顯示意外結束，不會用壞掉的值繼續跑。
+# 不要放密碼或金鑰。
+`;
+const SHELLS = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "login"]);
+// The shell that reports the login environment ($EDITOR and PATH): the user's own when it is sh, bash or zsh, otherwise
+// (fish, tcsh, csh, ...) /bin/zsh, else /bin/sh, because those do not take `-lc` or `$0` the POSIX way. POSIX sh syntax.
+const LOGIN_SHELL = 's=${SHELL:-/bin/sh}; case "${s##*/}" in sh|bash|zsh) ;; *) s=/bin/zsh; [ -x "$s" ] || s=/bin/sh ;; esac; ';
+// Runs the editor in that login shell (so PATH and $EDITOR are the real ones) and replaces that shell with it:
+// $0 is the editor command, $1 the file. When the editor quits the terminal ends, so a live terminal means a live editor.
+const EDITOR_SCRIPT = LOGIN_SHELL + 'exec "$s" -lc \'eval "exec $0 \\"\\$1\\""\' "$1" "$2"';
+// Asks the login shell what $EDITOR and nvim are; the leading newline keeps rc-file output without one from gluing onto the first marker line.
+const LOGIN_LOOKUP = LOGIN_SHELL + 'exec "$s" -lc \'printf "\\nEDITOR=%s\\n" "$EDITOR"; printf "NVIM=%s\\n" "$(command -v nvim)"\'';
+
 const POLL_MS = 500;
 const STOP_WAIT_MS = 120000; // the background flow needs 30 s + 5 s + 10 s at most; this is only a ceiling for waiting on it
 const PID_TRIES = 5;
@@ -103,17 +121,26 @@ const parse = (r) => {
  * @param {object} deps
  * @param {(args: string[]) => Promise<{code:number,stdout:string,stderr:string}>} deps.hc
  * @param {(command: string, args: string[], options?: {cwd?: string, timeout?: number}) => Promise<{code:number,stdout:string,stderr:string}>} deps.exec
- * @param {{ listDirs(path: string): Promise<string[] | null>, exists(path: string): Promise<boolean> }} deps.files
+ * @param {{ listDirs(path: string): Promise<string[] | null>, exists(path: string): Promise<boolean>, readText(path: string): Promise<string | null>, writeText(path: string, text: string): Promise<void> }} deps.files
  * @param {(ms: number) => Promise<void>} deps.sleep
  * @param {string} deps.scriptsRoot  e.g. `${home}/.config/runner`
- * @param {string} deps.stopFlowScript  the mod's stop-flow.sh: the whole stop flow, run in a background terminal that outlives the popup
+ * @param {string} deps.envWrapScript  the mod's run-with-env.sh: loads the two env files, then execs the start or stop script
+ * @param {string} deps.stopFlowScript the mod's stop-flow.sh: the whole stop flow, run in a background terminal that outlives the popup
  */
-export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScript }) {
+export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScript, envWrapScript }) {
   const scriptPath = (repo, command, file) => `${scriptsRoot}/${repo}/${command}/${file}`;
+  // The env file of a repo, or of one command of it (ADR 0004).
+  const envPath = (repo, command) => (command ? scriptPath(repo, command, "env") : `${scriptsRoot}/${repo}/env`);
 
   async function commandNames(repo) {
     const dirs = (await files.listDirs(`${scriptsRoot}/${repo}`)) ?? [];
     return [...dirs].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  }
+
+  // The name shown for a repo: the first line of its script folder's `name` file, trimmed; the repo id when there is none.
+  async function displayNameOf(repo) {
+    const text = await files.readText(`${scriptsRoot}/${repo}/name`);
+    return text?.split("\n")[0].trim() || repo;
   }
 
   // Every hc terminal in full (labels, pid, exit code), in one call, keeping only the ones runner started.
@@ -164,26 +191,49 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     };
   }
 
-  // Running runs of every other repo, newest first; repo + root + command are what stop() needs.
-  function othersView(all, repo) {
-    return all
+  // One group per other repo that has something running: its running runs, newest first (repo + root + command are what stop() needs).
+  // Groups are ordered by their newest run. Only running runs: no commands, nothing to start, no paths remembered (ADR 0001).
+  async function otherGroups(all, repo) {
+    const running = all
       .filter((t) => t.labels["runner.repo"] !== repo && isRunning(t))
-      .sort((a, b) => (b.created_ms ?? 0) - (a.created_ms ?? 0))
-      .map((t) => ({ repo: t.labels["runner.repo"], command: t.labels["runner.command"], root: t.labels["runner.root"], terminal: t.address }));
+      .sort((a, b) => (b.created_ms ?? 0) - (a.created_ms ?? 0));
+    const byRepo = new Map();
+    for (const t of running) {
+      const id = t.labels["runner.repo"];
+      if (!byRepo.has(id)) byRepo.set(id, []);
+      byRepo.get(id).push({ command: t.labels["runner.command"], root: t.labels["runner.root"], terminal: t.address });
+    }
+    return Promise.all([...byRepo].map(async ([id, runs]) => ({ repo: id, displayName: await displayNameOf(id), current: false, runningCount: runs.length, runs })));
   }
 
-  /** The popup's view model for the repo at `ctx = { repo, root }`. */
+  /**
+   * The popup's view model for the repo at `ctx = { repo, root }`: `{ repo, runningTotal, groups }`.
+   * `groups[0]` is always the current repo (`current: true`, `configured`, `commands`, `runningCount`), the rest are other repos
+   * (`current: false`, `runs`, `runningCount`). `runningTotal` counts every running run of every repo (for my-tabs).
+   */
   async function list(ctx) {
     const names = await commandNames(ctx.repo);
     const all = await runs();
-    const shared = { others: othersView(all, ctx.repo), runningTotal: runningCount(all) };
-    // A command folder deleted while its run is alive: still listed, marked removed, still stoppable.
-    const removed = [...new Set(all.filter((t) => t.labels["runner.repo"] === ctx.repo && t.labels["runner.root"] === ctx.root).map((t) => t.labels["runner.command"]))]
-      .filter((n) => !names.includes(n) && statusOf(runOf(all, ctx, n)) === "running")
-      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-      .map((n) => ({ ...commandView(all, ctx, n), status: "removed" }));
-    if (!names.length && !removed.length) return { repo: ctx.repo, configured: false, commands: [], ...shared };
-    return { repo: ctx.repo, configured: true, commands: [...names.map((n) => commandView(all, ctx, n)), ...removed], ...shared };
+    // A command folder deleted while its run is alive: still listed, marked removed, still stoppable. Runs of the repo's other
+    // worktrees count too (their rows carry `root`, the worktree to stop it in), so the group's running count matches its rows.
+    const pairs = new Map();
+    for (const t of all) {
+      const [command, root] = [t.labels["runner.command"], t.labels["runner.root"]];
+      if (t.labels["runner.repo"] === ctx.repo && !names.includes(command) && isRunning(t)) pairs.set(`${root}\n${command}`, { command, root });
+    }
+    const removed = [...pairs.values()]
+      .sort((a, b) => a.command.localeCompare(b.command, undefined, { numeric: true }) || (a.root === ctx.root ? -1 : b.root === ctx.root ? 1 : a.root.localeCompare(b.root)))
+      .map(({ command, root }) => ({ ...commandView(all, { repo: ctx.repo, root }, command), status: "removed", ...(root === ctx.root ? {} : { root }) }));
+    const configured = names.length > 0 || removed.length > 0;
+    const mine = {
+      repo: ctx.repo,
+      displayName: await displayNameOf(ctx.repo),
+      current: true,
+      configured,
+      runningCount: runningCount(all.filter((t) => t.labels["runner.repo"] === ctx.repo)),
+      commands: configured ? [...names.map((n) => commandView(all, ctx, n)), ...removed] : [],
+    };
+    return { repo: ctx.repo, runningTotal: runningCount(all), groups: [mine, ...(await otherGroups(all, ctx.repo))] };
   }
 
   /** Opens the repo's script folder in Finder. A folder that does not exist yet is not created: `{ ok: false, reason: "no-folder", path }`. */
@@ -192,6 +242,46 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     if (!(await files.exists(path))) return { ok: false, reason: "no-folder", path };
     await exec("open", [path]).catch(() => null);
     return { ok: true };
+  }
+
+  // The editor to open the env file with: the login shell's $EDITOR, else nvim, else null.
+  async function chooseEditor() {
+    const r = await exec("sh", ["-c", LOGIN_LOOKUP]).catch(() => null);
+    const line = (key) => (r?.stdout ?? "").split("\n").find((l) => l.startsWith(`${key}=`))?.slice(key.length + 1).trim() ?? "";
+    return line("EDITOR") || (line("NVIM") ? "nvim" : null);
+  }
+
+  // Is the editor in this tab still running? Its terminal is live and its foreground program is not a bare shell; an unknown answer counts as running.
+  async function editorRunning(tab, panes) {
+    for (const p of panes.filter((x) => x.tab === tab.id && x.terminal)) {
+      const t = parse(await hc(["get", "--json", p.terminal]));
+      if (!t) return true; // hc could not say: leave the tab alone rather than close an editor that may hold unsaved work
+      const name = String(t.foreground?.name ?? "").replace(/^-/, "");
+      if (t.state === "live" && name && !SHELLS.has(name)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 編輯環境變數: makes sure the repo's `env` exists (comments only), then returns the Herdr commands that show it in the
+   * space's `runner-env` tab: switch to the tab while its editor runs; otherwise open a new tab and close the old one
+   * (opened first, so closing never takes the space's last tab). No editor at all opens Finder: `{ ok: false, reason }`.
+   * @param {{ space: {id: string, tabs: {id: string, name: string, named: boolean}[]}, panes: {tab: string, terminal: string | null}[] }} where
+   */
+  async function editEnv(ctx, { space, panes }) {
+    const file = envPath(ctx.repo);
+    const folder = `${scriptsRoot}/${ctx.repo}`;
+    if (!(await files.exists(file))) await files.writeText(file, ENV_TEMPLATE);
+    const editor = await chooseEditor();
+    if (!editor) {
+      await exec("open", [folder]).catch(() => null);
+      return { ok: false, reason: "找不到 nvim" };
+    }
+    const tab = space.tabs.find((x) => x.named && x.name === "runner-env");
+    if (tab && (await editorRunning(tab, panes))) return { ok: true, actions: [{ name: "tab.select", args: { id: tab.id } }] };
+    const actions = [{ name: "tab.new", args: { name: "runner-env", space: space.id, folder, argv: ["sh", "-c", EDITOR_SCRIPT, "sh", editor, file] } }];
+    if (tab) actions.push({ name: "tab.close", args: { id: tab.id, confirmed: true } });
+    return { ok: true, actions };
   }
 
   /**
@@ -218,7 +308,7 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     for (const t of mine) if (t.state === "finished") await hc(["rm", "--json", t.address]);
     const labels = { "runner.repo": ctx.repo, "runner.command": name, "runner.root": ctx.root };
     const label = Object.entries(labels).flatMap(([k, v]) => ["--label", `${k}=${v}`]);
-    const run = await hc(["run", "--bg", "--no-parent", "--no-notify", "--json", "--cwd", ctx.root, ...label, "--", "bash", script]);
+    const run = await hc(["run", "--bg", "--no-parent", "--no-notify", "--json", "--cwd", ctx.root, ...label, "--", "bash", envWrapScript, envPath(ctx.repo), envPath(ctx.repo, name), script]);
     const address = parse(run)?.address;
     if (run.code !== 0 || !address) return { ok: false, reason: "run-failed", message: run.stdout || run.stderr };
     // The pid is only known once it runs; it stays the same through every build step up to the final exec.
@@ -263,6 +353,8 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
       RUNNER_REPO: ctx.repo,
       RUNNER_COMMAND: name,
       RUNNER_STOP_SCRIPT: hasScript ? script : "",
+      RUNNER_ENV_REPO: envPath(ctx.repo),
+      RUNNER_ENV_COMMAND: envPath(ctx.repo, name),
       ...(after ? { RUNNER_AFTER: after } : {}),
     };
     // hc run has no env option, so `env` carries the variables.
@@ -304,7 +396,8 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
    * Every flow is handed off first, each told to wait for the previous one, so the order holds even if the popup closes.
    */
   async function stopAll(ctx) {
-    const names = (await list(ctx)).commands.map((c) => c.name).reverse();
+    // This worktree's rows only: removed rows of other worktrees (with a `root`) are stopped one by one from their own row.
+    const names = (await list(ctx)).groups[0].commands.filter((c) => !c.root).map((c) => c.name).reverse();
     const begun = [];
     let after;
     for (const name of names) {
@@ -330,5 +423,5 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     return start(ctx, name);
   }
 
-  return { list, commandNames, start, stop, startAll, stopAll, stopThenStart, viewOutput, openScriptDir };
+  return { list, commandNames, start, stop, startAll, stopAll, stopThenStart, viewOutput, openScriptDir, editEnv };
 }
