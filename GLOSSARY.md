@@ -10,6 +10,18 @@
 一個 git repo，以主 worktree 為準；同一個 repo 的各個 worktree 共用同一份腳本。
 _Avoid_: 專案
 
+**repo 代號**:
+辨認一個 repo 的固定名字，取自主 worktree 的資料夾名；腳本資料夾與執行都以它歸屬到 repo。
+_Avoid_: key、repo name、repo 名稱
+
+**顯示名稱**:
+清單上代表一個 repo 的名字，可以由使用者改短；沒改時就是 repo 代號。
+_Avoid_: 別名、repo name
+
+**repo 群組**:
+清單上一個 repo 的區塊，底下列它的指令或執行，可以收合。
+_Avoid_: 巢狀、分組
+
 **space**:
 Herdr App 裡的一個工作地點，通常對應一個 repo 或它的一個 worktree，底下有多個分頁。
 _Avoid_: workspace、工作區
@@ -19,7 +31,7 @@ Herdr App 的 tab。
 _Avoid_: 頁籤、tab
 
 **腳本資料夾**:
-存放一個 repo 所有腳本的地方，不在任何 repo 的版控裡。
+存放一個 repo 的腳本、環境變數與顯示名稱的地方，不在任何 repo 的版控裡。
 _Avoid_: 設定、設定檔
 
 ### 指令與執行
@@ -39,6 +51,10 @@ _Avoid_: 項目、服務、程序
 **監控**:
 判斷一個執行是否還在運作；不包含 CPU、記憶體等指標。
 _Avoid_: 健康檢查
+
+**環境變數**:
+runner 啟動時交給腳本的 `KEY=VALUE` 值，分成整個 repo 共用的一份與各指令自己的一份，指令的蓋過 repo 的。
+_Avoid_: 設定、參數、選項
 
 ### 動作與狀態
 
