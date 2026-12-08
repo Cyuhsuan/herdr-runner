@@ -2,7 +2,7 @@
 // What a command's state is, and how to start and stop it, lives in core.js; this file talks to Herdr and draws.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, Input, InputState } from "gpui-base";
 import { exec, hc, home, spaces, panes, focused, terminals, theme, checking, run, readTextFile, writeTextFile, openOverlay, closeOverlay, props, settings, shared, setShared } from "herdr";
 import { readdir, readFile, exists } from "fs/promises";
 import { createRunner, createGroupFolds, endResult, parseGitPaths, personalPluginEnabled, entryMode, setupAction } from "./core.js";
@@ -75,6 +75,7 @@ const baseName = (path) => path.split("/").filter(Boolean).pop() ?? path;
 // The beacon layout's block for the side panel has this id and props {side: true}; a copy without that prop is the pop-up list.
 const PLACE = "runner.place";
 const SIDE_BLOCK = "runner-list";
+const envKey = (file, line) => `${file}:${line}`;
 const activeSpaceId = () => spaces().find((s) => s.active)?.id ?? null;
 
 export default class Runner extends View {
@@ -84,6 +85,12 @@ export default class Runner extends View {
       const p = props();
       this.copied = false;
       this.code = EditorState.new({ value: p.text || "（沒有輸出）", readonly: true, line_numbers: false, soft_wrap: false, font_family: settings().font_family });
+      return;
+    }
+    // Env window: another copy of this mod that lists the variables of one repo's env files.
+    if (props()?.view === "env") {
+      this.env = { repo: props().repo, phase: "loading", sections: [], message: "", inputs: new Map(), enabled: new Map(), notice: "" };
+      if (!checking()) this.loadEnvWindow(cx);
       return;
     }
     this.phase = "loading"; // loading | ready | message
@@ -241,28 +248,140 @@ export default class Runner extends View {
     run(a.name, a.args);
   }
 
-  // 編輯環境變數: the editor opens in this space's runner-env tab, then the popup closes so the keyboard goes to it.
-  editEnv(cx) {
-    const space = spaces().find((s) => s.active);
-    if (!space || this.busy.has("env")) return;
-    this.busy.add("env");
-    this.error = "";
-    cx.notify();
+  // 編輯環境變數: opens the env window (another copy of this mod, props.view) for the group's repo. The list stays open, popup or side panel.
+  editEnv(g) {
+    openOverlay({ mod: "runner", kind: "dialog", width: 640, height: 0.8, props: { view: "env", repo: g.repo } });
+  }
+
+  // The env window: reads the repo's env files when it opens (and again on 重新讀取), with one text box and one checkbox per variable.
+  // A box and its on/off state are keyed by file and line.
+  loadEnvWindow(cx) {
     cx.spawn(async (cx) => {
-      let opened = false;
       try {
-        const r = await makeRunner(cx).editEnv(this.ctx, { space, panes: panes(), side: this.side() });
-        if (r.ok) {
-          for (const a of r.actions) run(a.name, a.args);
-          opened = r.closeList;
-        } else this.error = r.reason;
+        const sections = (await makeRunner(cx).readEnvWindow(this.env.repo)).sections;
+        for (const st of this.env.inputs.values()) st.release();
+        this.env.inputs = new Map();
+        this.env.enabled = new Map();
+        for (const s of sections) {
+          for (const v of s.variables) {
+            this.env.enabled.set(envKey(s.file, v.line), v.enabled);
+            const st = InputState.new({ value: v.value });
+            st.on("change", (_e, cx) => cx.notify());
+            this.env.inputs.set(envKey(s.file, v.line), st);
+          }
+        }
+        this.env.sections = sections;
+        this.env.phase = "ready";
       } catch (e) {
-        this.error = e.message;
+        this.env.phase = "error";
+        this.env.message = e.message;
       }
-      this.busy.delete("env");
       cx.notify();
-      if (opened) closeOverlay(props().overlay);
     });
+  }
+
+  // The values typed and the on/off states set that differ from what was read, as the save takes them.
+  envChanges() {
+    const out = [];
+    for (const s of this.env.sections)
+      for (const v of s.variables) {
+        const key = envKey(s.file, v.line);
+        const st = this.env.inputs.get(key);
+        const enabled = this.env.enabled.get(key);
+        if (st && (st.value() !== v.value || enabled !== v.enabled)) out.push({ file: s.file, line: v.line, value: st.value(), enabled });
+      }
+    return out;
+  }
+
+  // 儲存: writes every changed file. All written: the window closes. A file changed outside: it stays open with a notice and 重新讀取.
+  saveEnv(cx) {
+    const e = this.env;
+    if (e.saving) return;
+    e.saving = true;
+    cx.spawn(async (cx) => {
+      try {
+        const { stale } = await makeRunner(cx).saveEnvWindow(e.sections, this.envChanges());
+        if (!stale.length) return closeOverlay(props().overlay);
+        e.notice = stale.map((t) => `${t}的環境變數檔在外面被改過，沒有儲存`).join("\n");
+      } catch (err) {
+        e.notice = err.message;
+      }
+      e.saving = false;
+      cx.notify();
+    });
+  }
+
+  // 重新讀取: drops the unsaved edits and reads every file again.
+  reloadEnv(cx) {
+    this.env.notice = "";
+    this.env.saving = false;
+    this.env.phase = "loading";
+    this.loadEnvWindow(cx);
+    cx.notify();
+  }
+
+  envWindow(t) {
+    const e = this.env;
+    const body = v_flex().gap(14);
+    if (e.phase === "ready" && !e.sections.length) body.child(div().text_color(t.muted).child("沒有可修改的變數，用重新設定產生"));
+    if (e.phase === "loading") body.child(div().text_color(t.muted).child("讀取中…"));
+    if (e.phase === "error") body.child(div().text_color(t.blocked).child(e.message));
+    for (const s of e.phase === "ready" ? e.sections : []) {
+      body.child(
+        v_flex().gap(6)
+          .child(div().text_color(t.foreground).font_semibold().child(s.title))
+          .children(s.variables.map((v) => this.envRow(t, s, v))),
+      );
+    }
+    const dirty = e.phase === "ready" && this.envChanges().length > 0;
+    // After a save that did not go through completely (a notice is up), the window's baseline no longer matches the files
+    // that were written, so only 重新讀取 and 取消 are left until it is read again.
+    const canSave = dirty && !e.notice;
+    const close = () => closeOverlay(props().overlay);
+    const footer = h_flex().justify_end().gap(8);
+    if (e.notice) footer.child(div().flex_1().min_w(0).text_size(12).text_color(t.blocked).child(e.notice));
+    if (e.notice) footer.child(this.button(t, "env-reload", "重新讀取", (_ev, cx) => this.reloadEnv(cx)));
+    if (e.sections.length) {
+      footer.child(this.button(t, "env-cancel", "取消", close));
+      footer.child(this.button(t, "env-save", "儲存", (_ev, cx) => this.saveEnv(cx), !canSave));
+    } else {
+      footer.child(this.button(t, "env-close", "關閉", close));
+    }
+    return v_flex()
+      .id("runner-env-window")
+      .size_full()
+      .min_h(0)
+      .p(14)
+      .gap(10)
+      .rounded(8)
+      .bg(t.popover)
+      .text_size(13)
+      .child(div().text_size(12).text_color(t.muted).child("下次啟動才生效；正在跑的執行不受影響"))
+      .child(div().id("runner-env-scroll").flex_1().min_h(0).overflow_y_scrollbar().child(body))
+      .child(footer);
+  }
+
+  // One variable: a checkbox (on = handed to the script), its name, a text box for its value (also while it is off) and the explaining comment above it, smaller and dimmer.
+  envRow(t, s, v) {
+    const key = envKey(s.file, v.line);
+    const st = this.env.inputs.get(key);
+    const on = this.env.enabled.get(key) ?? v.enabled;
+    return v_flex().gap(2).px(8).py(4).rounded(6).bg(t.raised)
+      .child(
+        h_flex().items_center().gap(8)
+          .child(
+            h_flex().id(`env-on-${key}`).flex_none().w(18).h(18).items_center().justify_center().rounded(4).border_1().border_color(t.input).cursor_pointer()
+              .text_size(12).text_color(t.done)
+              .on_click((_ev, cx) => {
+                this.env.enabled.set(key, !on);
+                cx.notify();
+              })
+              .child(on ? "✓" : ""),
+          )
+          .child(div().flex_none().text_color(on ? t.foreground : t.muted).child(v.name))
+          .child(div().flex_1().min_w(0).child(Input.new(st))),
+      )
+      .when(v.comment.length > 0, (el) => el.child(div().text_size(11).text_color(t.muted).child(v.comment.join("\n"))));
   }
 
   openScriptDir(cx, repo) {
@@ -296,8 +415,12 @@ export default class Runner extends View {
       .child(Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0));
   }
 
-  button(t, id, label, onClick) {
-    return h_flex().id(id).h(26).px(10).items_center().rounded(6).border_1().border_color(t.input).bg(t.raised).text_size(12).text_color(t.foreground).cursor_pointer().hover((s) => s.opacity(0.88)).on_click(onClick).child(label);
+  // `off` greys it out and ignores presses.
+  button(t, id, label, onClick, off = false) {
+    return h_flex().id(id).h(26).px(10).items_center().rounded(6).border_1().border_color(t.input).bg(t.raised).text_size(12).text_color(t.foreground)
+      .when(off, (el) => el.opacity(0.4))
+      .when(!off, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click(onClick))
+      .child(label);
   }
 
   // A small icon button with a tooltip. `off` greys it out and ignores presses; the tooltip still shows.
@@ -342,13 +465,18 @@ export default class Runner extends View {
   // What 「⋯」 expands to: text buttons for the rarely used actions. Another repo's group only opens its script folder.
   menuItems(t, g) {
     const close = (fn) => (_e, cx) => { this.menuOpen = null; fn(cx); cx.notify(); };
-    if (!g.current) return g.actions.openFolder ? [this.button(t, `open-folder-${g.repo}`, "開啟腳本資料夾", close((cx) => this.openScriptDir(cx, g.repo)))] : [];
+    if (!g.current) {
+      const others = [];
+      if (g.actions.openFolder) others.push(this.button(t, `open-folder-${g.repo}`, "開啟腳本資料夾", close((cx) => this.openScriptDir(cx, g.repo))));
+      if (g.actions.editEnv) others.push(this.button(t, `edit-env-${g.repo}`, "編輯環境變數", close(() => this.editEnv(g))));
+      return others;
+    }
     const entry = entryMode({ configured: g.configured, pluginEnabled: this.pluginEnabled });
     if (entry.mode !== "list") return [];
     const items = [];
     if (g.actions.reconfigure) items.push(this.button(t, "reconfigure", "重新設定", close(() => this.openSetup())));
     if (g.actions.openFolder) items.push(this.button(t, "open-folder", "開啟腳本資料夾", close((cx) => this.openScriptDir(cx))));
-    if (g.actions.editEnv) items.push(this.button(t, "edit-env", this.busy.has("env") ? "…" : "編輯環境變數", close((cx) => this.editEnv(cx))));
+    if (g.actions.editEnv) items.push(this.button(t, "edit-env", "編輯環境變數", close(() => this.editEnv(g))));
     return items;
   }
 
@@ -461,6 +589,7 @@ export default class Runner extends View {
   render(cx) {
     const t = theme();
     if (this.code) return this.outputWindow(t);
+    if (this.env) return this.envWindow(t);
     this.watch(cx);
     const side = this.side();
     return v_flex()

@@ -112,7 +112,7 @@ test("when no root can be found, starting is off with a hint carrying the old pa
   const t = w.add(lab("shop", "6-job", "/old/shop"));
   const g = await shop(w, ctx, { folders: [] });
   assert.deepEqual(g.missingRoot, { path: "/old/shop" });
-  assert.deepEqual(g.actions, { start: false, stop: true, viewOutput: true, openFolder: true, editEnv: false, reconfigure: false });
+  assert.deepEqual(g.actions, { start: false, stop: true, viewOutput: true, openFolder: true, editEnv: true, reconfigure: false });
   assert.deepEqual(g.commands.map((c) => [c.name, c.status, c.actions.start, c.actions.stop]), [["5-web", "idle", false, false], ["6-job", "starting", false, true]]);
   assert.equal(g.commands[1].terminal, t.address);
   assert.equal((await runner(w).start({ repo: "shop", root: g.root }, "5-web")).ok, false);

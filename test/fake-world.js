@@ -36,7 +36,6 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
     pidLag: 0, // `hc get` leaves out `pid` this many times (a run still spawning)
     getFailures: 0, // `hc get` fails (not JSON, exit 1) this many times
     connectResult: null, // replaces the answer of `hc connect`, to simulate it failing
-    login: { editor: "", nvim: "/opt/homebrew/bin/nvim" }, // what the login shell reports for $EDITOR and `command -v nvim`
     gitAt: {}, // folder -> stdout of `git rev-parse` there, for working out a repo from the open spaces
     onSleep: null, // (ms) => void
   };
@@ -129,11 +128,6 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
 
   w.exec = async (command, args, options) => {
     w.calls.push(["exec", command, ...args]);
-    if (command === "sh" && args[1].includes("EDITOR=")) {
-      // the login-shell lookup of $EDITOR and nvim
-      const lines = [`EDITOR=${w.login.editor ?? ""}`, `NVIM=${w.login.nvim ?? ""}`];
-      return { code: 0, stdout: `rc noise\n${lines.join("\n")}\n`, stderr: "" };
-    }
     if (command === "sh") {
       if (w.connectResult) return w.connectResult;
       // `hc connect` with a terminal.list request: every terminal as a full object

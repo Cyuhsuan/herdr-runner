@@ -1,8 +1,7 @@
-// Side-panel ticket 04: the list as a side-panel block: which group is open when the current repo changes, and what 編輯環境變數 does.
+// Side-panel ticket 04: the list as a side-panel block: which group is open when the current repo changes.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createGroupFolds } from "../mods/runner/core.js";
-import { makeWorld, ctx, runner } from "./fake-world.js";
 
 // A stand-in for shared("runner.collapsed"): the saved list of collapsed repo ids.
 const store = (initial) => {
@@ -54,22 +53,4 @@ test("with no current repo every group follows the record", () => {
   folds.setCurrent(null);
   assert.equal(folds.isOpen("api"), true);
   assert.equal(folds.isOpen("shop"), false);
-});
-
-const space = { id: "s1", tabs: [] };
-
-test("editEnv in the pop-up list asks for the list to close; in the side panel it does not", async () => {
-  const w = makeWorld({ folders: { api: ["10-db"] } });
-  const popup = await runner(w).editEnv(ctx, { space, panes: [] });
-  const side = await runner(w).editEnv(ctx, { space, panes: [], side: true });
-  assert.equal(popup.closeList, true);
-  assert.equal(side.closeList, false);
-  assert.deepEqual(side.actions, popup.actions, "the editor's tab opens the same way");
-  assert.equal(side.ok, true);
-});
-
-test("editEnv hands the keyboard to the editor's tab: its Herdr commands do not ask to stay in the background", async () => {
-  const w = makeWorld({ folders: { api: ["10-db"] } });
-  const r = await runner(w).editEnv(ctx, { space, panes: [], side: true });
-  assert.ok(r.actions.every((a) => a.args.focus !== false));
 });

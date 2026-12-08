@@ -72,12 +72,12 @@ test("a repo no longer configured is listed with only its running runs", async (
   assert.deepEqual(groups[1].runs.map((x) => x.terminal), [t.address]);
 });
 
-test("another repo group can stop, view output and open its folder, but not edit env or reconfigure", async () => {
+test("another repo group can stop, view output and open its folder and edit env, but not reconfigure", async () => {
   const w = makeWorld({ folders: { api: ["1-db"], shop: ["5-web"] } });
   setRoot(w, "shop", "/work/shop");
   w.add(lab("shop", "5-web", "/work/shop"));
   const [mine, shop] = await groupsOf(w);
-  assert.deepEqual(shop.actions, { start: true, stop: true, viewOutput: true, openFolder: true, editEnv: false, reconfigure: false });
+  assert.deepEqual(shop.actions, { start: true, stop: true, viewOutput: true, openFolder: true, editEnv: true, reconfigure: false });
   assert.equal(shop.commands[0].actions.start, false); // it is running already
   assert.equal(shop.commands[0].actions.stop, true);
   assert.equal(mine.commands[0].actions.start, true);

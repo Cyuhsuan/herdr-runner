@@ -51,24 +51,7 @@ export function setupAction(space, root) {
   return { name: "tab.new", args: { name: "runner-setup", space: space.id, folder: root, argv: ["claude"], task: "/home:runner-setup" } };
 }
 
-const ENV_TEMPLATE = `# 這個 repo 所有指令共用的環境變數，啟動與停止腳本都會載入。
-# 格式：每行一個 KEY=VALUE，# 開頭是註解。
-# 這個檔案是 bash 語法：值含空白或 ; & | $ < > ( ) # 時要用單引號括起來，例如 KEY='a;b c'。
-# 覆寫順序：這份先載入，指令資料夾裡的 env 後載入、同名時蓋過這份；RUNNER_* 一律以 runner 為準。
-# 啟動腳本讀啟動時的值，停止腳本讀停止當下的值；改了之後，正在跑的執行要停止再啟動才用新值。
-# 檔案寫錯時，這次啟動會顯示意外結束，不會用壞掉的值繼續跑。
-# 不要放密碼或金鑰。
-`;
 const GIT_READONLY_FLAGS = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
-const SHELLS =new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "login"]);
-// The shell that reports the login environment ($EDITOR and PATH): the user's own when it is sh, bash or zsh, otherwise
-// (fish, tcsh, csh, ...) /bin/zsh, else /bin/sh, because those do not take `-lc` or `$0` the POSIX way. POSIX sh syntax.
-const LOGIN_SHELL = 's=${SHELL:-/bin/sh}; case "${s##*/}" in sh|bash|zsh) ;; *) s=/bin/zsh; [ -x "$s" ] || s=/bin/sh ;; esac; ';
-// Runs the editor in that login shell (so PATH and $EDITOR are the real ones) and replaces that shell with it:
-// $0 is the editor command, $1 the file. When the editor quits the terminal ends, so a live terminal means a live editor.
-const EDITOR_SCRIPT = LOGIN_SHELL + 'exec "$s" -lc \'eval "exec $0 \\"\\$1\\""\' "$1" "$2"';
-// Asks the login shell what $EDITOR and nvim are; the leading newline keeps rc-file output without one from gluing onto the first marker line.
-const LOGIN_LOOKUP = LOGIN_SHELL + 'exec "$s" -lc \'printf "\\nEDITOR=%s\\n" "$EDITOR"; printf "NVIM=%s\\n" "$(command -v nvim)"\'';
 
 const POLL_MS = 500;
 const STOP_WAIT_MS = 120000; // the background flow needs 30 s + 5 s + 10 s at most; this is only a ceiling for waiting on it
@@ -138,6 +121,102 @@ const endHeader = (t) => ({
   result: endResult(t.exit_code, t.signal),
   finishedAt: t.finished_ms != null ? localTime(t.finished_ms) : "未知",
 });
+
+const VAR_LINE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
+const OFF_LINE = /^#\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
+// The literal a bash value means, or null when it is anything but a plain literal: bare (no space, quote, `$`, backtick,
+// backslash or shell syntax characters), whole single-quoted, or whole double-quoted without `$`, backtick or backslash.
+function literalOf(raw) {
+  if (/^[^\s'"`$\\;&|<>()*?\[\]{}~!#]*$/.test(raw)) return raw;
+  // Single-quoted, where a quote inside is written `'\''` (what quoteEnvValue produces).
+  if (/^'(?:[^']|'\\'')*'$/.test(raw)) return raw.slice(1, -1).replaceAll("'\\''", "'");
+  if (/^"[^"`$\\]*"$/.test(raw)) return raw.slice(1, -1);
+  return null;
+}
+
+// Which lines of a bash file are the middle or end of something started earlier: inside a quote left open, or after a
+// trailing backslash. Those lines are not variables, whatever they look like. A comment line, or `#` after a space, ends the
+// scanning of its line, so an apostrophe in a comment opens nothing.
+function continuationLines(lines) {
+  const inside = new Set();
+  let quote = null;
+  let cont = false;
+  lines.forEach((line, i) => {
+    if (quote || cont) inside.add(i);
+    cont = false;
+    if (!quote && line.startsWith("#")) return;
+    for (let j = 0; j < line.length; j++) {
+      const c = line[j];
+      if (quote === "'") {
+        if (c === "'") quote = null;
+      } else if (c === "\\") {
+        if (j === line.length - 1) cont = true;
+        j++;
+      } else if (quote === '"') {
+        if (c === '"') quote = null;
+      } else if (c === "'" || c === '"') quote = c;
+      else if (c === "#" && (j === 0 || /\s/.test(line[j - 1]))) break;
+    }
+  });
+  return inside;
+}
+
+/**
+ * The variables of an env file (a bash file, ADR 0008), in file order: `{ name, value, enabled, comment, line, raw }`.
+ * `KEY=VALUE` is enabled; `# KEY=VALUE` is a disabled one. `value` is the literal without quotes. `comment` is the comment
+ * lines right above it (leading `#` and one space removed). `line` is its 0-based index in `text.split("\n")` and `raw` that
+ * line as written, so a later write-back can change just that line. Anything else is not a variable and is left out.
+ */
+export function parseEnvFile(text) {
+  const lines = String(text ?? "").split("\n");
+  const inside = continuationLines(lines);
+  const found = lines.map((raw, i) => {
+    if (inside.has(i)) return null;
+    const on = VAR_LINE.exec(raw);
+    const off = on ? null : OFF_LINE.exec(raw);
+    const m = on ?? off;
+    const value = m ? literalOf(m[2]) : null;
+    return value == null ? null : { name: m[1], value, enabled: Boolean(on) };
+  });
+  const result = [];
+  found.forEach((v, line) => {
+    if (!v) return;
+    const comment = [];
+    for (let i = line - 1; i >= 0 && lines[i].startsWith("#") && !found[i] && !inside.has(i); i--) comment.unshift(lines[i].replace(/^# ?/, ""));
+    result.push({ ...v, comment, line, raw: lines[line] });
+  });
+  return result;
+}
+
+const LINE_BREAKS = /[\r\n\u2028\u2029]/g;
+
+/** A value as it is written after `KEY=`: line breaks (newline, U+2028, U+2029) removed; bare when only `A-Za-z0-9_./:,@%+-`, else single-quoted (`'` as `'\''`). */
+export function quoteEnvValue(value) {
+  const v = String(value ?? "").replace(LINE_BREAKS, "");
+  return /^[A-Za-z0-9_.\/:,@%+-]*$/.test(v) ? v : `'${v.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * `text` with the given edits applied: `edits` is `[{ line, value, enabled? }]` (`line` as in parseEnvFile; no `enabled` keeps the
+ * state). Only a line whose value or state changes is rewritten: a new value gives `KEY=VALUE` (`# KEY=VALUE` when it ends up
+ * disabled); a new state alone only adds or drops the `# ` in front, so the value and its quoting stay. Every other line stays
+ * byte for byte, and so does the final newline.
+ */
+export function applyEnvEdits(text, edits) {
+  const lines = text.split("\n");
+  const vars = new Map(parseEnvFile(text).map((v) => [v.line, v]));
+  for (const { line, value, enabled } of edits) {
+    const v = vars.get(line);
+    if (!v) continue;
+    const on = enabled ?? v.enabled;
+    if (v.value === String(value).replace(LINE_BREAKS, "")) {
+      if (on !== v.enabled) lines[line] = on ? v.raw.replace(/^#\s*/, "") : `# ${v.raw}`;
+    } else {
+      lines[line] = `${on ? "" : "# "}${v.name}=${quoteEnvValue(value)}`;
+    }
+  }
+  return lines.join("\n");
+}
 
 const parse = (r) => {
   try {
@@ -290,7 +369,7 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
         runningCount: running.length,
         // When 全部啟動 / 全部停止 have something to do: start needs a startable command and a usable root; stop reaches every worktree.
         bulk: { start: canStart && names.some((n) => { const v = commandView(all, ctx, n); return v.actions.start && !v.conflict; }), stop: running.length > 0 || runs.length > 0 },
-        actions: { start: canStart, stop: true, viewOutput: true, openFolder: names.length > 0, editEnv: false, reconfigure: false },
+        actions: { start: canStart, stop: true, viewOutput: true, openFolder: names.length > 0, editEnv: names.length > 0, reconfigure: false },
         commands: names.map((n) => { const v = commandView(all, ctx, n); return { ...v, actions: { ...v.actions, start: canStart && v.actions.start } }; }),
         runs,
       });
@@ -338,7 +417,7 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
       runningCount: runningCount(all.filter((t) => t.labels["runner.repo"] === ctx.repo)),
       // 全部啟動 / 全部停止 act on this worktree's rows only; an unconfigured repo has neither.
       bulk: { start: commands.some((c) => !c.root && c.actions.start && !c.conflict), stop: commands.some((c) => !c.root && c.actions.stop) },
-      actions: { start: configured, stop: true, viewOutput: true, openFolder: configured, editEnv: configured, reconfigure: configured && pluginEnabled },
+      actions: { start: configured, stop: true, viewOutput: true, openFolder: configured, editEnv: names.length > 0, reconfigure: configured && pluginEnabled },
       commands,
     };
   }
@@ -351,45 +430,46 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     return { ok: true };
   }
 
-  // The editor to open the env file with: the login shell's $EDITOR, else nvim, else null.
-  async function chooseEditor() {
-    const r = await exec("sh", ["-c", LOGIN_LOOKUP]).catch(() => null);
-    const line = (key) => (r?.stdout ?? "").split("\n").find((l) => l.startsWith(`${key}=`))?.slice(key.length + 1).trim() ?? "";
-    return line("EDITOR") || (line("NVIM") ? "nvim" : null);
-  }
-
-  // Is the editor in this tab still running? Its terminal is live and its foreground program is not a bare shell; an unknown answer counts as running.
-  async function editorRunning(tab, panes) {
-    for (const p of panes.filter((x) => x.tab === tab.id && x.terminal)) {
-      const t = parse(await hc(["get", "--json", p.terminal]));
-      if (!t) return true; // hc could not say: leave the tab alone rather than close an editor that may hold unsaved work
-      const name = String(t.foreground?.name ?? "").replace(/^-/, "");
-      if (t.state === "live" && name && !SHELLS.has(name)) return true;
+  /**
+   * What the 環境變數視窗 shows for `repo`: `{ sections: [{ title, file, text, variables }] }`, the repo's shared env file first
+   * (titled 「〈顯示名稱〉共用」), then each command's in list order (titled with the command name). A file that is missing or has
+   * no variable (disabled ones count) is left out; no sections at all means nothing to edit. `text` is the file as read: the
+   * baseline a later save compares against. Reads only; it never creates a file.
+   */
+  async function readEnvWindow(repo) {
+    const targets = [{ title: `${await displayNameOf(repo)}共用`, file: envPath(repo) }];
+    for (const name of await commandNames(repo)) targets.push({ title: name, file: envPath(repo, name) });
+    const sections = [];
+    for (const { title, file } of targets) {
+      const text = await files.readText(file);
+      const variables = text == null ? [] : parseEnvFile(text);
+      if (variables.length) sections.push({ title, file, text, variables });
     }
-    return false;
+    return { sections };
   }
 
   /**
-   * 編輯環境變數: makes sure the repo's `env` exists (comments only), then returns the Herdr commands that show it in the
-   * space's `runner-env` tab: switch to the tab while its editor runs; otherwise open a new tab and close the old one
-   * (opened first, so closing never takes the space's last tab). No editor at all opens Finder: `{ ok: false, reason }`.
-   * `closeList` says whether the pop-up list closes afterwards; the side panel's list (`side`) stays, and the opened tab takes the keyboard.
-   * @param {{ space: {id: string, tabs: {id: string, name: string, named: boolean}[]}, panes: {tab: string, terminal: string | null}[], side?: boolean }} where
+   * Saves the env window's edits: `sections` as readEnvWindow returned them, `changes` `[{ file, line, value, enabled? }]` (no `enabled` keeps the state). Each file is
+   * written on its own, only when its text really changes, with the text read as the baseline. A file that no longer holds
+   * that text is not written. Returns `{ saved, stale }`: the titles of the sections written and of those changed outside.
+   * Starts, stops and shows nothing.
    */
-  async function editEnv(ctx, { space, panes, side = false }) {
-    const file = envPath(ctx.repo);
-    const folder = `${scriptsRoot}/${ctx.repo}`;
-    if (!(await files.exists(file))) await files.writeText(file, ENV_TEMPLATE, null);
-    const editor = await chooseEditor();
-    if (!editor) {
-      await exec("open", [folder]).catch(() => null);
-      return { ok: false, reason: "找不到 nvim" };
+  async function saveEnvWindow(sections, changes) {
+    const saved = [];
+    const stale = [];
+    for (const s of sections) {
+      const edits = changes.filter((c) => c.file === s.file);
+      const next = applyEnvEdits(s.text, edits);
+      if (next === s.text) continue;
+      try {
+        await files.writeText(s.file, next, s.text);
+        saved.push(s.title);
+      } catch (e) {
+        if ((await files.readText(s.file)) === s.text) throw e;
+        stale.push(s.title);
+      }
     }
-    const tab = space.tabs.find((x) => x.named && x.name === "runner-env");
-    if (tab && (await editorRunning(tab, panes))) return { ok: true, closeList: !side, actions: [{ name: "tab.select", args: { id: tab.id } }] };
-    const actions = [{ name: "tab.new", args: { name: "runner-env", space: space.id, folder, argv: ["sh", "-c", EDITOR_SCRIPT, "sh", editor, file] } }];
-    if (tab) actions.push({ name: "tab.close", args: { id: tab.id, confirmed: true } });
-    return { ok: true, closeList: !side, actions };
+    return { saved, stale };
   }
 
   /**
@@ -561,5 +641,5 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     return start(ctx, name);
   }
 
-  return { list, commandNames, start, stop, startAll, stopAll, stopThenStart, viewOutput, openScriptDir, editEnv };
+  return { list, commandNames, start, stop, startAll, stopAll, stopThenStart, viewOutput, openScriptDir, readEnvWindow, saveEnvWindow };
 }
