@@ -12,7 +12,7 @@ A popup that lists the commands of the repo your current space belongs to (API, 
 
 - It needs herdr-core's `hc` (the one on your PATH, or `~/.local/bin/hc`) and `bash`.
 - It only tracks runs it started itself. Things you start by hand in a terminal are not listed.
-- No restart on crash, no start at boot, no notification when a run ends, no port or health checks.
+- No restart on crash, no start at boot, no notification when a run ends, no port numbers or health checks (it only looks at whether the program listens on a TCP port, see Starting state).
 - After a reboot, background terminals are gone or ended; ended ones show as stopped or crashed, gone ones as not started, never as running.
 - The stop flow (your `stop.sh`, then Ctrl-C, then kill) runs in a background terminal of its own, so closing the popup does not interrupt it; `stop.sh` output is not shown.
 
@@ -73,9 +73,33 @@ Two optional files, both `KEY=VALUE` lines (one per line, `#` starts a comment),
 
 A missing file is skipped. Both `start.sh` and `stop.sh` see the values as ordinary `$VAR`; the start script reads the values as of start time, the stop script the values as of stop time. Changing a file does not touch a running command; the new value applies the next time you start it, and `stop.sh` already sees it when you stop. A file with any line that fails (a syntax error, a stray space around `=`) ends that start as "crashed", and the output shows the error.
 
-Runner does this with the bundled `run-with-env.sh`: it runs `bash run-with-env.sh <repo env> <command env> <script>`, which sources the two files with `set -a` and ends with `exec bash <script>`. Only the file paths go on the command line, so the values never show in `ps`, and because of the `exec` the foreground process is still your script itself.
+Runner does this with the bundled `run-with-env.sh`: it runs `bash run-with-env.sh <repo env> <command env> <script> [args…]`, which sources the two files with `set -a` and ends with `exec bash <script> [args…]`. Only the file paths go on the command line, so the values never show in `ps`, and because of the `exec` the foreground process is still your script itself.
 
 The edit-environment-variables button (see Use) opens the repo's `env` for you.
+
+## Starting state
+
+A running run has two stages. From pressing start until the main program serves, it reads 啟動中 (in the working colour); then it reads 運作中 (in the done colour). Building, waiting for a dependency and the first seconds of the main program all count as 啟動中. 啟動中 is still running: it blocks a second start, counts as a worktree conflict, can be stopped and its output viewed, and counts in the group and total numbers. A run that ends reads stopped or crashed as before, whether or not it ever got to 運作中.
+
+How "serves" is decided (a small check terminal, started right after the run, looks every 2 s; it has no time limit and ends when the run does):
+
+- The foreground program, or any process it started, has a TCP LISTEN socket. No port number is needed.
+- The foreground program is `docker`: entering it is enough (databases, SFTP).
+- `READY_WHEN=exec` in the command's `env` (or the repo's): the foreground program is no longer a shell, which is enough. A TCP LISTEN counts as well. The default is `READY_WHEN=listen`, the first two rules only.
+
+Once ready, the run keeps 運作中 even if it stops listening for a moment. The result is stored as the label `runner.ready=1` on the run's terminal, so it holds with the popup closed.
+
+A run stays 啟動中 forever when:
+
+- the program listens on no TCP port, is not `docker`, and the command does not declare `READY_WHEN=exec` (a background worker, for example);
+- it declares `READY_WHEN=exec` but `start.sh` ends with `exec` of a shell, or never gets to its `exec`, and nothing it started listens either (a failing build stays 啟動中 until it ends and shows crashed);
+- the check terminal could not be started (the popup says why);
+- runner could not read the run's pid (`no-pid`), so no check terminal was started for it;
+- the run was started before this version of the mod was installed: it has no check terminal and no `runner.ready`, so stop it and start it again to get 運作中.
+
+A run can also turn 運作中 early: while `start.sh` is still building, any process it started that briefly listens on a TCP port (a build daemon such as Gradle's, for example) counts as serving, and 運作中 is never taken back. For such a command use `READY_WHEN=exec`, or stop the daemon before the final `exec`.
+
+For a command that never listens, put `READY_WHEN=exec` in its `env`, and end `start.sh` with `exec` of the real program.
 
 ## Script rules
 
@@ -139,7 +163,7 @@ rm -f "$RUNNER_ROOT/.server.lock"
 ## Use
 
 - The list is a stack of repo groups. Each group's title is the display name and the number of running runs; click the title to fold or unfold it. The current repo's group comes first and is expanded every time the popup opens; a folded other repo stays folded after closing the popup and restarting the App.
-- In the current repo's group: one row per command: a status dot, the name, the status (running, stopped, crashed with the exit code, never started) and a start or stop button.
+- In the current repo's group: one row per command: a status dot, the name, the status (starting, running, stopped, crashed with the exit code, never started) and a start or stop button.
 - Start all and stop all work in folder order and in reverse. Start all skips what is already running.
 - If the same command runs in another worktree of the repo, the row says so and offers "stop that one, start this one".
 - The output button opens Herdr's peek for a running command, and a read-only text window (scrollable, with a copy-all button) for an ended one.

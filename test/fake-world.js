@@ -3,7 +3,22 @@
 // The stop flow runs in a background terminal started with `env RUNNER_*=... bash <stop-flow script>`: the world records
 // that call in w.stoppers and lets w.stopFlow(env, target) decide what the flow did to the target (default: Ctrl-C ended it).
 
+import { createRunner } from "../mods/runner/core.js";
+
 export const SCRIPTS = "/home/u/.config/runner";
+export const ROOT = "/work/api";
+export const ctx = { repo: "api", root: ROOT };
+export const STOP_FLOW = "/mod/stop-flow.sh";
+export const ENV_WRAP = "/mod/run-with-env.sh";
+export const READY_CHECK = "/mod/ready-check.sh";
+
+// A runner over a world, wired like main.js wires it.
+export const runner = (w) => createRunner({ hc: w.hc, exec: w.exec, files: w.files, sleep: w.sleep, scriptsRoot: SCRIPTS, stopFlowScript: STOP_FLOW, envWrapScript: ENV_WRAP, readyCheckScript: READY_CHECK });
+// A runner-labelled terminal of the current repo and worktree.
+export const labelled = (w, command, extra = {}, over = {}) =>
+  w.add({ labels: { "runner.repo": "api", "runner.command": command, "runner.root": ROOT, ...extra }, ...over });
+// The current repo's group, first in the view model.
+export const current = async (w) => (await runner(w).list(ctx)).groups[0];
 
 export function makeWorld({ folders = {}, stopFlow = (_env, target) => target && target.finish() } = {}) {
   const w = {
@@ -17,6 +32,7 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
     stopFlow, // (env, target terminal) => void, runs when the stop flow's background terminal is started
     stoppers: [], // { env, argv, cwd, address } for every stop flow handed off
     stopperRunFails: false,
+    readyCheckRunFails: false, // starting the ready-check terminal fails
     pidLag: 0, // `hc get` leaves out `pid` this many times (a run still spawning)
     getFailures: 0, // `hc get` fails (not JSON, exit 1) this many times
     connectResult: null, // replaces the answer of `hc connect`, to simulate it failing
@@ -24,6 +40,7 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
     onSleep: null, // (ms) => void
   };
   w.scripts.add("/mod/stop-flow.sh"); // the stop flow script shipped with the mod
+  w.scripts.add("/mod/ready-check.sh"); // the ready-check script shipped with the mod
   for (const [repo, cmds] of Object.entries(folders)) {
     for (const c of cmds) {
       w.scripts.add(`${SCRIPTS}/${repo}/${c}/start.sh`);
@@ -70,6 +87,7 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
       const argv = rest.slice(rest.indexOf("--") + 1);
       const isStopper = argv[0] === "env";
       if (isStopper && w.stopperRunFails) return out(1, { error: { kind: "spawn" } });
+      if (w.readyCheckRunFails && argv.includes("/mod/ready-check.sh")) return out(1, { error: { kind: "spawn" } });
       const term = w.add({ labels, argv, cwd: rest[rest.indexOf("--cwd") + 1] });
       if (isStopper) {
         const env = Object.fromEntries(argv.filter((a) => /^RUNNER_[A-Z_]+=/.test(a)).map((a) => [a.split("=")[0], a.slice(a.indexOf("=") + 1)]));

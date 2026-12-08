@@ -4,10 +4,17 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] skill 說明何時寫 `READY_WHEN=exec`、何時不寫，以及註解內容
-- [ ] 重新設定模式保留使用者已寫的 `READY_WHEN`
-- [ ] 實際產出由票 04 實測
+- [x] skill 說明何時寫 `READY_WHEN=exec`、何時不寫，以及註解內容
+- [x] 重新設定模式保留使用者已寫的 `READY_WHEN`
+- [x] 實際產出由票 04 實測
 
 ## Answer
+
+home repo 分支 `feat/runner-setup-ready-when`，`plugin/skills/runner-setup/SKILL.md` 第 4 節新增「Starting」一條。
+
+逐項驗證：
+- 何時寫、何時不寫、註解內容：「Starting」一條寫明不聽 port 又不是 docker 才寫，附中文註解範例；聽 port 的主程式與 docker 指令不寫。
+- 重新設定保留：「In revise mode」一條改成明列 `READY_WHEN` 也保留。
+- 實際產出：由票 04 實測。

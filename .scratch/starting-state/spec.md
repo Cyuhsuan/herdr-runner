@@ -61,6 +61,7 @@ Status: ready-for-agent
 - 預設：目標執行的前景程序或它的任何子孫程序有 TCP LISTEN，就算開始服務。不需要 port 號。`dotnet run` 這類會再帶起真正程式的啟動器，靠子孫程序也能涵蓋。
 - docker 特例：前景程式名稱是 docker 時，進入主程式就算開始服務。
 - 指令的環境變數 `READY_WHEN`：`exec` 表示前景程式已不是 shell（進入主程式）就算開始服務；`listen`（預設）表示照預設規則。值以兩層 `env` 載入後的結果為準（指令層蓋過 repo 層）。
+- `READY_WHEN=exec` 時，前景程式已不是 shell 或有 TCP LISTEN 任一成立都算開始服務（決定：接受有 LISTEN 也算，只會讓執行更早變成運作中，不會誤擋或誤殺）。
 - 開始服務後加上 `runner.ready=1`，之後不再移除。
 
 ### 檢查用的背景終端機

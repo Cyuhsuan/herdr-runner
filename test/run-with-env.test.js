@@ -97,3 +97,16 @@ test("a value with ; or & works once it is single-quoted", () => {
   assert.equal(x.a, "Server=x;Database=y");
   assert.equal(x.b, "http://h/?a=1&b=2");
 });
+
+test("arguments after the script are passed on to it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-with-env-args-"));
+  try {
+    const script = join(dir, "start.sh");
+    writeFileSync(script, `echo "$1|$2|$#" > "${dir}/seen"\n`);
+    const r = spawnSync("/bin/bash", [WRAP, "", "", script, "t5", "123"], { env: { PATH: process.env.PATH }, encoding: "utf8" });
+    assert.equal(r.status, 0);
+    assert.equal(readFileSync(join(dir, "seen"), "utf8").trim(), "t5|123|2");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

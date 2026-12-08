@@ -5,6 +5,7 @@
 # A file that cannot be loaded (a syntax error, or any line that fails, not only the last one) prints the error and ends non-zero,
 # which shows as 意外結束. `.` alone would report just the status of the file's last command, so an ERR trap watches every line.
 # bash 3.2 compatible (macOS).
+# Any arguments after the script are passed on to it (the ready check gets its target that way).
 # RUNNER_* are set after the files, so they win over a file that sets the same name.
 
 repo_env=$1
@@ -22,4 +23,5 @@ for f in "$repo_env" "$command_env"; do
 done
 set +a
 eval "$runner_vars"
-exec bash "$script"
+shift 3
+exec bash "$script" "$@"

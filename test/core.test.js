@@ -1,22 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRunner, endResult, projectFromCommonDir, parseGitPaths, runningCount, personalPluginEnabled, entryMode, setupAction } from "../mods/runner/core.js";
-import { makeWorld, SCRIPTS } from "./fake-world.js";
+import { makeWorld, SCRIPTS, ROOT, ctx, STOP_FLOW, ENV_WRAP, READY_CHECK, runner, labelled, current } from "./fake-world.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-const ROOT = "/work/api";
-const ctx = { repo: "api", root: ROOT };
-const STOP_FLOW = "/mod/stop-flow.sh";
-const ENV_WRAP = "/mod/run-with-env.sh";
-const runner = (w) => createRunner({ hc: w.hc, exec: w.exec, files: w.files, sleep: w.sleep, scriptsRoot: SCRIPTS, stopFlowScript: STOP_FLOW, envWrapScript: ENV_WRAP });
-const labelled = (w, command, extra = {}, over = {}) =>
-  w.add({ labels: { "runner.repo": "api", "runner.command": command, "runner.root": ROOT, ...extra }, ...over });
-
-// The current repo's group, first in the view model.
-const current = async (w) => (await runner(w).list(ctx)).groups[0];
 
 test("a repo without a script folder is unconfigured", async () => {
   const w = makeWorld();
@@ -45,11 +34,11 @@ test("a command that was never started is idle and can be started", async () => 
   assert.deepEqual(c.actions, { start: true, stop: false });
 });
 
-test("a live terminal whose foreground pid matches runner.pid is running and can be stopped", async () => {
+test("a live terminal whose foreground pid matches runner.pid is starting and can be stopped", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55 });
   const [c] = (await current(w)).commands;
-  assert.equal(c.status, "running");
+  assert.equal(c.status, "starting");
   assert.deepEqual(c.actions, { start: false, stop: true });
 });
 
@@ -114,13 +103,57 @@ test("start opens a background hc terminal running bash start.sh from the worktr
   assert.deepEqual(labels, ["runner.repo=api", "runner.command=10-db", `runner.root=${ROOT}`]);
 });
 
+test("once runner.pid is set, start hands the target's address and pid to a ready-check terminal run through the env wrapper, with no runner.* label", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  const r = await runner(w).start(ctx, "10-db");
+  assert.equal(r.ok, true);
+  assert.equal(r.readyCheck, undefined);
+  const [, check] = hcCalls(w, "run");
+  assert.deepEqual(check.slice(0, 7), ["hc", "run", "--bg", "--no-parent", "--no-notify", "--rm", "--json"]);
+  assert.equal(check[check.indexOf("--cwd") + 1], ROOT);
+  const t = w.terminals.get(r.terminal);
+  assert.deepEqual(check.slice(check.indexOf("--") + 1), ["bash", ENV_WRAP, `${SCRIPTS}/api/env`, `${SCRIPTS}/api/10-db/env`, READY_CHECK, r.terminal, String(t.pid)]);
+  assert.equal(check.includes("--label"), false);
+  assert.equal(check.some((a) => a.startsWith("runner.")), false);
+  // the label call came first: the check never sees a target without runner.pid
+  assert.ok(w.calls.findIndex((c) => c[1] === "label") < w.calls.indexOf(check));
+  // the check terminal is not a run
+  assert.deepEqual((await current(w)).commands.map((c) => [c.name, c.status]), [["10-db", "starting"]]);
+});
+
+test("when the ready-check terminal cannot be started, start still succeeds and carries the reason back", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  w.readyCheckRunFails = true;
+  const r = await runner(w).start(ctx, "10-db");
+  assert.equal(r.ok, true);
+  assert.match(r.readyCheck.message, /spawn/);
+  assert.equal((await current(w)).commands[0].status, "starting");
+});
+
+test("when the mod has no ready-check script, start still succeeds and says which file is missing", async () => {
+  const w = makeWorld({ folders: { api: ["10-db"] } });
+  w.scripts.delete(READY_CHECK);
+  const r = await runner(w).start(ctx, "10-db");
+  assert.equal(r.ok, true);
+  assert.equal(r.readyCheck.message, READY_CHECK);
+  assert.equal(hcCalls(w, "run").length, 1);
+});
+
+test("start-all hands each started command its own ready check", async () => {
+  const w = makeWorld({ folders: { api: ["10-db", "20-api"] } });
+  const results = await runner(w).startAll(ctx);
+  assert.deepEqual(results.map((r) => r.ok), [true, true]);
+  const checks = hcCalls(w, "run").filter((c) => c.includes(READY_CHECK));
+  assert.deepEqual(checks.map((c) => c[c.length - 2]), results.map((r) => r.terminal));
+});
+
 test("start adds runner.pid after the run, from the terminal's pid", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   const r = await runner(w).start(ctx, "10-db");
   const t = w.terminals.get(r.terminal);
   assert.equal(t.labels["runner.pid"], String(t.pid));
-  assert.deepEqual(verbsOf(w), ["run", "get", "label"]);
-  assert.equal((await current(w)).commands[0].status, "running");
+  assert.deepEqual(verbsOf(w), ["run", "get", "label", "run"]);
+  assert.equal((await current(w)).commands[0].status, "starting");
 });
 
 test("start removes the previous finished run of the same command and worktree, and leaves other worktrees' alone", async () => {
@@ -246,7 +279,7 @@ test("when the background flow cannot be started, the stopping label is taken ba
   const r = await runner(w).stop(ctx, "10-db");
   assert.deepEqual([r.ok, r.reason], [false, "stop-failed"]);
   assert.equal(t.labels["runner.stopping"], undefined);
-  assert.equal((await current(w)).commands[0].status, "running");
+  assert.equal((await current(w)).commands[0].status, "starting");
 });
 
 test("when the stop flow script is missing, nothing is labelled", async () => {
@@ -262,7 +295,7 @@ test("when the stop flow script is missing, nothing is labelled", async () => {
 
 const other = (w, repo, command, over = {}) =>
   w.add({ labels: { "runner.repo": repo, "runner.command": command, "runner.root": `/work/${repo}` }, ...over });
-const startsOf = (w) => w.calls.filter((c) => c[0] === "hc" && c[1] === "run").map((c) => c[c.length - 1].split("/").slice(-2)[0]);
+const startsOf = (w) => w.calls.filter((c) => c[0] === "hc" && c[1] === "run" && !c.includes(READY_CHECK)).map((c) => c[c.length - 1].split("/").slice(-2)[0]);
 
 test("start all starts commands in folder order and skips the one already running", async () => {
   const w = makeWorld({ folders: { api: ["20-api", "5-db", "30-web"] } });
@@ -319,7 +352,7 @@ test("the view model lists running runs of other repos with repo, command and ro
   other(w, "shop", "6-old", { state: "finished" });
   const [, shop, ...rest] = (await runner(w).list(ctx)).groups;
   assert.equal(rest.length, 0);
-  assert.deepEqual(shop, { repo: "shop", displayName: "shop", current: false, runningCount: 1, runs: [{ command: "5-web", root: "/work/shop", terminal: t.address }] });
+  assert.deepEqual(shop, { repo: "shop", displayName: "shop", current: false, runningCount: 1, runs: [{ command: "5-web", root: "/work/shop", terminal: t.address, status: "starting" }] });
 });
 
 test("other repos are listed even when this repo is unconfigured, and can be stopped", async () => {
@@ -402,11 +435,11 @@ test("stopThenStart finishes the other worktree's stop flow before it starts thi
   assert.equal(other.state, "finished");
   assert.equal(other.labels["runner.stopping"], "1");
   assert.equal(w.stoppers[0].env.RUNNER_ROOT, WT2);
-  const runs = hcCalls(w, "run");
+  const runs = hcCalls(w, "run").filter((c) => !c.includes(READY_CHECK));
   assert.equal(runs.length, 2);
   assert.equal(runs[1].at(-1), `${SCRIPTS}/api/10-db/start.sh`);
   const [c] = (await current(w)).commands;
-  assert.deepEqual([c.status, c.conflict], ["running", null]);
+  assert.deepEqual([c.status, c.conflict], ["starting", null]);
 });
 
 test("stopThenStart with no conflict just starts", async () => {
@@ -457,7 +490,7 @@ test("a brand new runner with no earlier state lists running runs from hc alone"
   labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55 });
   labelled(w, "20-api", { "runner.pid": "66" }, { pid: 66 });
   const view = await current(w);
-  assert.deepEqual(view.commands.map((c) => c.status), ["running", "running"]);
+  assert.deepEqual(view.commands.map((c) => c.status), ["starting", "starting"]);
 });
 
 test("kept as a tab and now a shell with another pid: stopped if it was stopping", async () => {
@@ -486,7 +519,7 @@ test("a deleted command folder with a live run shows removed and can still be st
   labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55 });
   labelled(w, "20-gone", { "runner.pid": "66" }, { pid: 66 });
   const view = await current(w);
-  assert.deepEqual(view.commands.map((c) => [c.name, c.status]), [["10-db", "running"], ["20-gone", "removed"]]);
+  assert.deepEqual(view.commands.map((c) => [c.name, c.status]), [["10-db", "starting"], ["20-gone", "removed"]]);
   assert.deepEqual(view.commands[1].actions, { start: false, stop: true });
 });
 
@@ -588,7 +621,7 @@ test("a running run wins over a newer finished one", async () => {
   const live = running(w);
   labelled(w, "10-db", {}, { screen: "x" }).finish({ exit_code: 1 });
   const [c] = (await current(w)).commands;
-  assert.deepEqual([c.status, c.terminal], ["running", live.address]);
+  assert.deepEqual([c.status, c.terminal], ["starting", live.address]);
 });
 
 test("start asks for the pid again while the run is still spawning, and reports no-pid when it never shows", async () => {
@@ -693,7 +726,7 @@ test("the current group keeps the removed-command row and its running count", as
   labelled(w, "10-db");
   labelled(w, "20-gone");
   const g = await current(w);
-  assert.deepEqual(g.commands.map((c) => [c.name, c.status]), [["10-db", "running"], ["20-gone", "removed"]]);
+  assert.deepEqual(g.commands.map((c) => [c.name, c.status]), [["10-db", "starting"], ["20-gone", "removed"]]);
   assert.equal(g.runningCount, 2);
 });
 
@@ -705,7 +738,7 @@ test("a removed command still running in another worktree is listed with that wo
   const g = await current(w);
   assert.deepEqual(g.commands.map((c) => [c.name, c.status, c.root ?? null]), [["10-db", "idle", null], ["20-gone", "removed", WT2]]);
   assert.deepEqual(g.commands[1].actions, { start: false, stop: true });
-  assert.equal(g.runningCount, g.commands.filter((c) => c.status === "running" || c.status === "removed").length);
+  assert.equal(g.runningCount, g.commands.filter((c) => c.status === "starting" || c.status === "running" || c.status === "removed").length);
 });
 
 test("every command folder removed, the only run in another worktree: the group is still configured with that row", async () => {
@@ -821,6 +854,7 @@ const realLookupRunner = (w, env) =>
     scriptsRoot: SCRIPTS,
     stopFlowScript: STOP_FLOW,
     envWrapScript: ENV_WRAP,
+    readyCheckScript: READY_CHECK,
   });
 
 test("the editor argv opens the file even when the login shell is tcsh (or a fish that is not there)", () => {

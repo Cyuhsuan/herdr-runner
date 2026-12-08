@@ -88,6 +88,9 @@ function isRunning(t) {
   return pid === undefined || Number(pid) === t.foreground?.pid;
 }
 
+/** A run in progress, starting or running (ADR 0005: starting is a part of running). */
+const isAlive = (status) => status === "running" || status === "starting";
+
 const OUTPUT_LINES = 1000;
 
 const pad2 = (n) => String(n).padStart(2, "0");
@@ -126,8 +129,9 @@ const parse = (r) => {
  * @param {string} deps.scriptsRoot  e.g. `${home}/.config/runner`
  * @param {string} deps.envWrapScript  the mod's run-with-env.sh: loads the two env files, then execs the start or stop script
  * @param {string} deps.stopFlowScript the mod's stop-flow.sh: the whole stop flow, run in a background terminal that outlives the popup
+ * @param {string} deps.readyCheckScript the mod's ready-check.sh: polls a started run and labels it runner.ready=1 once it serves
  */
-export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScript, envWrapScript }) {
+export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScript, envWrapScript, readyCheckScript }) {
   const scriptPath = (repo, command, file) => `${scriptsRoot}/${repo}/${command}/${file}`;
   // The env file of a repo, or of one command of it (ADR 0004).
   const envPath = (repo, command) => (command ? scriptPath(repo, command, "env") : `${scriptsRoot}/${repo}/env`);
@@ -163,16 +167,16 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     return mine.findLast(isRunning) ?? mine[mine.length - 1] ?? null;
   }
 
-  // running: live and still the process we started. Anything else is over: stopped if we stopped it, crashed if not.
+  // running: live and still the process we started; starting until it has `runner.ready`. Anything else is over: stopped if we stopped it, crashed if not.
   function statusOf(t) {
     if (!t) return "idle";
-    if (isRunning(t)) return "running";
+    if (isRunning(t)) return t.labels["runner.ready"] ? "running" : "starting";
     return t.labels["runner.stopping"] ? "stopped" : "crashed";
   }
 
   // Another worktree of the same repo that is running this command now, as `{ root, terminal }`, else null.
   function conflictOf(all, { repo, root }, command) {
-    const t = all.find((x) => x.labels["runner.repo"] === repo && x.labels["runner.command"] === command && x.labels["runner.root"] !== root && statusOf(x) === "running");
+    const t = all.find((x) => x.labels["runner.repo"] === repo && x.labels["runner.command"] === command && x.labels["runner.root"] !== root && isAlive(statusOf(x)));
     return t ? { root: t.labels["runner.root"], terminal: t.address } : null;
   }
 
@@ -186,8 +190,8 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
       signal: t?.signal ?? null,
       terminal: t?.address ?? null,
       finishedMs: t?.finished_ms ?? null,
-      conflict: status === "running" ? null : conflictOf(all, ctx, name),
-      actions: { start: status !== "running", stop: status === "running" },
+      conflict: isAlive(status) ? null : conflictOf(all, ctx, name),
+      actions: { start: !isAlive(status), stop: isAlive(status) },
     };
   }
 
@@ -201,7 +205,7 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     for (const t of running) {
       const id = t.labels["runner.repo"];
       if (!byRepo.has(id)) byRepo.set(id, []);
-      byRepo.get(id).push({ command: t.labels["runner.command"], root: t.labels["runner.root"], terminal: t.address });
+      byRepo.get(id).push({ command: t.labels["runner.command"], root: t.labels["runner.root"], terminal: t.address, status: statusOf(t) });
     }
     return Promise.all([...byRepo].map(async ([id, runs]) => ({ repo: id, displayName: await displayNameOf(id), current: false, runningCount: runs.length, runs })));
   }
@@ -291,7 +295,7 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
   async function viewOutput(ctx, name) {
     const t = runOf(await runs(), ctx, name);
     if (!t) return { kind: "none" };
-    if (statusOf(t) === "running") return { kind: "peek", terminal: t.address };
+    if (isAlive(statusOf(t))) return { kind: "peek", terminal: t.address };
     const read = parse(await hc(["read", "--json", "--lines", String(OUTPUT_LINES), t.address]));
     return { kind: "output", terminal: t.address, header: endHeader(t), text: read?.text ?? "" };
   }
@@ -300,7 +304,7 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
   async function start(ctx, name) {
     const all = await runs();
     const mine = all.filter((t) => t.labels["runner.repo"] === ctx.repo && t.labels["runner.command"] === name && t.labels["runner.root"] === ctx.root);
-    if (statusOf(runOf(all, ctx, name)) === "running") return { ok: false, reason: "already-running" };
+    if (isAlive(statusOf(runOf(all, ctx, name)))) return { ok: false, reason: "already-running" };
     const conflict = conflictOf(all, ctx, name);
     if (conflict) return { ok: false, reason: "worktree-conflict", conflict };
     const script = scriptPath(ctx.repo, name, "start.sh");
@@ -320,7 +324,20 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     }
     if (!pid) return { ok: false, reason: "no-pid", message: address };
     await hc(["label", "--json", address, `runner.pid=${pid}`]);
-    return { ok: true, terminal: address };
+    const readyCheck = await beginReadyCheck(ctx, name, address, pid);
+    return { ok: true, terminal: address, ...(readyCheck ? { readyCheck } : {}) };
+  }
+
+  /**
+   * Hands the target to the ready-check script in a background terminal of its own (ADR 0005), run through the env wrapper so it
+   * sees READY_WHEN. It carries no runner.* label, so it is never a run. Returns undefined, or `{ message }` when it could not start:
+   * the run is fine then, it just stays 啟動中.
+   */
+  async function beginReadyCheck(ctx, name, address, pid) {
+    if (!(await files.exists(readyCheckScript))) return { message: readyCheckScript };
+    const run = await hc(["run", "--bg", "--no-parent", "--no-notify", "--rm", "--json", "--cwd", ctx.root, "--", "bash", envWrapScript, envPath(ctx.repo), envPath(ctx.repo, name), readyCheckScript, address, String(pid)]);
+    if (run.code !== 0 || !parse(run)?.address) return { message: run.stdout || run.stderr };
+    return undefined;
   }
 
   // Gone only when hc says so (finished, or no such terminal). A failed call says nothing, so the run counts as still there.
@@ -338,7 +355,7 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
   async function beginStop(ctx, name, after) {
     const all = await runs();
     const t = runOf(all, ctx, name);
-    if (statusOf(t) !== "running") return { ok: false, reason: "not-running" };
+    if (!isAlive(statusOf(t))) return { ok: false, reason: "not-running" };
     if (!(await files.exists(stopFlowScript))) return { ok: false, reason: "missing-stop-flow", message: stopFlowScript };
     const address = t.address;
     await hc(["label", "--json", address, "runner.stopping=1"]);

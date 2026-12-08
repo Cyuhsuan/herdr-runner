@@ -30,6 +30,7 @@ const makeRunner = (cx) => createRunner({
   // stop-flow.sh finds run-with-env.sh next to itself, so the mod's folder is named here only.
   envWrapScript: `${modDir()}/run-with-env.sh`,
   stopFlowScript: `${modDir()}/stop-flow.sh`,
+  readyCheckScript: `${modDir()}/ready-check.sh`,
 });
 
 // Where the current space is now: the focused terminal, then the space's terminals, then its folder.
@@ -53,7 +54,10 @@ async function locate() {
   return null;
 }
 
-const STATUS_TEXT = { running: "運作中", stopped: "已停止", idle: "未啟動", removed: "指令已移除" };
+const STATUS_TEXT = { starting: "啟動中", running: "運作中", stopped: "已停止", idle: "未啟動", removed: "指令已移除" };
+const statusColor = (t, status) => ({ starting: t.working, running: t.done, stopped: t.dim, crashed: t.blocked, idle: t.muted, removed: t.blocked })[status];
+// Shown when the run started but its check terminal did not: it stays 啟動中 for good.
+const uncheckedText = (name, message) => `${name}：已啟動，但檢查終端機沒帶起，會一直顯示啟動中（${message}）`;
 const statusText = (c) => (c.status !== "crashed" ? STATUS_TEXT[c.status] : `意外結束（${endResult(c.exitCode, c.signal)}）`);
 
 export default class Runner extends View {
@@ -103,7 +107,7 @@ export default class Runner extends View {
   watch(cx) {
     const key = terminals()
       .filter((t) => t.labels?.["runner.repo"])
-      .map((t) => `${t.address}:${t.state}:${t.foreground?.pid ?? ""}:${t.labels["runner.stopping"] ?? ""}`)
+      .map((t) => `${t.address}:${t.state}:${t.foreground?.pid ?? ""}:${t.labels["runner.stopping"] ?? ""}:${t.labels["runner.ready"] ?? ""}`)
       .join("|");
     if (key === this.seen || !this.ctx || checking()) return;
     this.seen = key;
@@ -124,6 +128,7 @@ export default class Runner extends View {
       try {
         const r = await makeRunner(cx)[verb](root ? { ...this.ctx, root } : this.ctx, name);
         if (!r.ok) this.error = `${name}：${r.reason}${r.message ? `（${r.message}）` : ""}`;
+        else if (r.readyCheck) this.error = uncheckedText(name, r.readyCheck.message);
         await this.reload(cx);
       } catch (e) {
         this.error = `${name}：${e.message}`;
@@ -143,7 +148,13 @@ export default class Runner extends View {
       try {
         const results = await makeRunner(cx)[verb === "start" ? "startAll" : "stopAll"](this.ctx);
         const failed = results.filter((r) => !r.ok && !r.skipped);
-        if (failed.length) this.error = failed.map((r) => `${r.name}：${r.reason}`).join("；");
+        const unchecked = results.filter((r) => r.ok && r.readyCheck);
+        if (failed.length || unchecked.length) {
+          this.error = [
+            ...failed.map((r) => `${r.name}：${r.reason}`),
+            ...unchecked.map((r) => uncheckedText(r.name, r.readyCheck.message)),
+          ].join("；");
+        }
         await this.reload(cx);
       } catch (e) {
         this.error = e.message;
@@ -257,7 +268,7 @@ export default class Runner extends View {
   }
 
   row(t, c) {
-    const color = { running: t.done, stopped: t.dim, crashed: t.blocked, idle: t.muted, removed: t.blocked }[c.status];
+    const color = statusColor(t, c.status);
     const key = c.root ? `${c.root}:${c.name}` : c.name;
     const busy = this.busy.has(key) || this.busy.has("*");
     const verb = c.actions.stop ? "stop" : "start";
@@ -336,7 +347,7 @@ export default class Runner extends View {
     return v_flex().id(`runs-${g.repo}`).gap(6).children(g.runs.map((o) => {
       const key = `other-${o.terminal}`;
       return h_flex().id(key).items_center().gap(8).h(34).px(8).rounded(6).bg(t.raised)
-        .child(div().size(8).flex_none().rounded(4).bg(t.done))
+        .child(div().size(8).flex_none().rounded(4).bg(statusColor(t, o.status)))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(o.command))
         .child(div().max_w(160).truncate().text_size(11).text_color(t.muted).child(o.root))
         .child(this.button(t, `btn-${key}`, this.busy.has(key) ? "…" : "停止", (_e, cx) => this.stopOther(g.repo, o, cx)));
