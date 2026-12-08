@@ -4,7 +4,7 @@
 
 Herdr App 的 mod：`runner`。
 
-一個彈出清單，列出目前 space 所屬 repo 的每條指令（API、後台、資料庫容器等），用按鈕啟動或停止。清單由可收合的 repo 群組組成：目前 repo 排第一，其他 repo 只列正在運作的執行。每次啟動都是一個 `hc` 背景終端機，不會多開 pane 或分頁。清單會顯示每個執行是還在運作、意外結束，還是你自己停止的；也列出其他 repo 的執行，並隨時可以看輸出。
+一份清單，列出所有已設定 repo 的指令（API、後台、資料庫容器等），用按鈕啟動或停止。清單有兩種顯示方式：按了才出現的**彈出**，或常駐在 Herdr App 版面右側、在 Files、Changes、Git Graph 下方的**側欄**。清單由可收合的 repo 群組組成：目前 space 所屬的 repo 排第一，其後是其他所有已設定的 repo，所以在任何 space 都能啟動或停止它們。每次啟動都是一個 `hc` 背景終端機，不會多開 pane 或分頁。清單會顯示每個執行是還在運作、意外結束，還是你自己停止的，也隨時可以看輸出。按鈕是圖示加 tooltip。
 
 ![Runner](preview.png)
 
@@ -14,7 +14,7 @@ Herdr App 的 mod：`runner`。
 - 只追蹤 runner 自己啟動的執行；你手動在終端機開的東西不會列出。
 - 不會在掛掉時自動重啟、不會開機自動啟動、結束時不發通知、不讀 port 號、不做 health check（只看程式有沒有在聽 TCP port 來判斷啟動中，見「啟動中」）。
 - 重開機後背景終端機會消失或變成已結束；已結束的顯示已停止或意外結束，消失的顯示未啟動，不會誤判成運作中。
-- 停止流程（你的 `stop.sh`、Ctrl-C、強制結束）跑在獨立的背景終端機裡，關掉彈出清單不會中斷；`stop.sh` 的輸出看不到。
+- 停止流程（你的 `stop.sh`、Ctrl-C、強制結束）跑在獨立的背景終端機裡，關掉清單不會中斷；`stop.sh` 的輸出看不到。
 
 ## 安裝
 
@@ -35,6 +35,17 @@ herdr-app do mod.open --name runner
 
 或綁在快捷鍵、按鈕上，例如在 `keys.json` 放 `{ "command": "mod.open", "args": { "name": "runner" } }`。
 
+### 側欄
+
+側欄需要一份放了 runner 區塊的版面；mod 本身只用名字找它：
+
+- 區塊 id 是 `runner-list`，mod 是 `runner`，props 是 `{ "side": true }`；
+- 放在和 Files、Changes、Git Graph 同一欄，是兩個子節點中的下段，兩段都用 `weight` 分配高度（一段收起時另一段才會佔滿整欄），預設收起。
+
+herdr-beacon 的版面（另一個 repo）就是這樣：右欄分成上段（Files、Changes、Git Graph 的 stack）與下段 `runner-list`，它的 `my-tabs` Runner 按鈕配合使用。版面沒有這個區塊時，清單只能彈出。清單在側欄顯示與否，就是版面的點選紀錄，整個版面一份、不分 space，所以切換 space 後清單還在，重開 App 後也還在。
+
+顯示方式（彈出或側欄）存在 `shared("runner.place")`：`"popup"`（預設）或 `"side"`，跨 space 一份，重開後仍有效。清單頂端的工具列可以切換。beacon `my-tabs` 的 Runner 按鈕讀它：側欄時顯示或收起側欄的清單，彈出時打開彈出的清單。
+
 ## 腳本資料夾
 
 指令來自 repo 外的資料夾，不進任何版控：
@@ -44,6 +55,7 @@ herdr-app do mod.open --name runner
   <repo 代號>/             # 主 worktree 的資料夾名
     name                   # 可省略：顯示名稱（第一行）
     env                    # 可省略：這個 repo 所有指令共用的環境變數
+    root                   # repo 路徑：主 worktree 的絕對路徑，由 runner 寫入
     10-db/                 # 一條指令一個資料夾，資料夾名就是指令名
       start.sh
       stop.sh              # 可省略
@@ -56,7 +68,16 @@ herdr-app do mod.open --name runner
 - `<repo 代號>` 是 repo 主 worktree 的資料夾名。worktree space 也靠它找到同一份腳本，所以新開 worktree 不用重設。
 - 指令依資料夾名稱排序列出、啟動，停止則反向。資料夾名加數字前綴（`10-db`、`20-api`），依賴服務才會先啟動。
 - 沒有這個資料夾或資料夾是空的，就顯示「這個 repo 還沒有設定指令」。
-- `name`、`env` 與各指令裡的 `env` 都是檔案不是資料夾，所以不會被當成指令。
+- `name`、`env`、`root` 與各指令裡的 `env` 都是檔案不是資料夾，所以不會被當成指令。
+
+### repo 路徑
+
+`<repo 代號>/root` 是一行文字：repo 主 worktree 的絕對路徑。有了它，人在別的 repo 的 space 時也能啟動這個 repo 的指令，而且一律跑在主 worktree。不必手寫：
+
+- 在已設定 repo 的 space 打開清單時寫入（repo 搬了位置就更新）。既有的 repo 第一次在它的 space 打開清單就補上。
+- 初始設定與重新設定（`/home:runner-setup`）也會寫。
+- bare repo 沒有主 worktree 路徑，所以不寫。
+- 記下的路徑失效時，runner 先從開著的 space 找到那個 repo 並改用它；真的找不到，啟動與全部啟動變成不可按，群組會告訴你補法（到那個 repo 的 space 打開一次清單）；停止與看輸出照常可用，因為它們只靠執行本身的標籤。
 
 ### 顯示名稱
 
@@ -162,15 +183,17 @@ rm -f "$RUNNER_ROOT/.server.lock"
 
 ## 使用
 
-- 清單是一疊 repo 群組。每個群組的標題是顯示名稱與運作中的數量；點標題可以收合或展開。目前 repo 的群組排第一，每次打開清單都是展開；收合的其他 repo 在關掉清單、重開 App 後仍維持收合。
-- 目前 repo 的群組裡，每條指令一列：狀態圓點、名稱、狀態（啟動中、運作中、已停止、意外結束與結束碼、未啟動）、啟動或停止按鈕。
+- **工具列**固定在清單頂端（沒有 git repo 的 space 也有）：左邊是「Runner」與所有 repo 的運作中總數，右邊是圖示按鈕。彈出的清單有「改到側欄」（關掉彈出、顯示側欄的清單、記下側欄）；側欄的清單有「改回彈出」（收起側欄的清單、記下彈出）與「收起」（只收清單，Files 等上段不受影響）。上下兩段都收起時右欄才整欄收起。工具列下方的清單主體可以捲動。
+- 清單是一疊 repo 群組：目前 repo（目前 space 有 repo 的話）排第一，接著是其他所有已設定的 repo，依顯示名稱排序。側欄的清單在你切換 space 後跟著換目前 repo，並在它成為目前 repo 時展開；沒有 git repo 的 space 就沒有目前 repo 群組，也不會顯示錯誤。有執行在跑但已不是已設定的 repo，仍會列出，只含運作中的執行。群組標題是顯示名稱與運作中的數量；點標題可以收合或展開。收合的其他 repo 在關掉清單、重開 App 後仍維持收合；沒有紀錄的 repo 預設展開。
+- 按鈕是圖示加 tooltip。群組標題右側有全部啟動、全部停止與「⋯」（按它們不會收合群組、不跳確認、沒事可做時是不可按的樣子）。tooltip 寫明範圍：全部啟動在主 worktree（其他 repo）或這個 worktree（目前 repo）；全部停止停這個 worktree（目前 repo）或所有 worktree（其他 repo）。「⋯」在標題下方展開一排文字按鈕，再按一次或選了其中一項就收起：目前 repo 有重新設定、開啟腳本資料夾、編輯環境變數，其他 repo 只有開啟腳本資料夾。
+- 指令列：狀態圓點、名稱、worktree 資料夾名（完整路徑在 tooltip）、短狀態（啟動中、運作中、已停止、意外結束、未啟動；意外結束的結束碼或訊號在 tooltip）、看輸出圖示（未啟動的指令沒有）、啟動或停止圖示。
 - 全部啟動依資料夾順序，全部停止反向；全部啟動會略過已在運作的。
-- 同一條指令在這個 repo 的另一個 worktree 運作中時，該列會提示，並提供「停止那邊、改啟動這邊」。
+- 在任何 space 都能啟動、停止任何已設定的 repo；啟動一律跑在那個 repo 的主 worktree（見「repo 路徑」）。其他 repo 的群組可以單條啟動、停止、全部啟動、全部停止、看輸出、開啟腳本資料夾；編輯環境變數、重新設定與初始設定只在目前 repo 的群組。
+- 同一條指令在這個 repo 的另一個 worktree 運作中時，該列顯示「在〈資料夾名〉跑」加一顆切換圖示（tooltip 是「停止那邊、改啟動這邊」）。其他 repo 不在主 worktree 的執行另外成列並標明 worktree，可以停止與看輸出。
 - 看輸出：運作中開 Herdr 的 peek；已結束開唯讀文字視窗（可捲動、選取，有「複製全部」）。
-- 其他 repo 的群組只列正在運作的執行（不能啟動指令），各有停止按鈕。
-- 沒有指令的 repo 顯示初始設定按鈕：開一個 `runner-setup` 分頁跑 Claude Code 並送出 `/home:runner-setup`，這需要作者的個人層 plugin；沒有的話請照上面手寫腳本。
+- 沒有指令的 repo 顯示初始設定按鈕：開一個 `runner-setup` 分頁跑 Claude Code 並送出 `/home:runner-setup`，這需要作者的個人層 plugin；沒有的話請照上面手寫腳本。其他 repo 的群組照樣列出。
 - 「開啟腳本資料夾」按鈕會在 Finder 打開這個 repo 的腳本資料夾。
-- 「編輯環境變數」按鈕（已設定的 repo 才有）：`<repo 代號>/env` 不存在時先建立一個只有說明註解的檔案，再在目前 space 的 `runner-env` 分頁打開它，工作目錄是腳本資料夾，並關掉清單。編輯器依序是：login 環境的 `$EDITOR`（login shell 不是 sh、bash、zsh，例如 fish 或 tcsh 時，改用 `/bin/zsh` 取得 login 環境）、`nvim`；兩者都沒有就用 Finder 打開腳本資料夾，清單顯示找不到 nvim。`$EDITOR` 必須是會留在前景的終端機編輯器，例如 nvim、vim；包裝腳本型（如 `code -w`）不支援（分頁會被當成只剩 shell 而被取代）。編輯器還開著時再按一次會切到那個分頁；只剩 shell 就重開一個新分頁取代它。
+- 「編輯環境變數」按鈕（已設定的 repo 才有）：`<repo 代號>/env` 不存在時先建立一個只有說明註解的檔案，再在目前 space 的 `runner-env` 分頁打開它，工作目錄是腳本資料夾，並關掉清單（側欄的清單不關，鍵盤交給編輯器的分頁）。編輯器依序是：login 環境的 `$EDITOR`（login shell 不是 sh、bash、zsh，例如 fish 或 tcsh 時，改用 `/bin/zsh` 取得 login 環境）、`nvim`；兩者都沒有就用 Finder 打開腳本資料夾，清單顯示找不到 nvim。`$EDITOR` 必須是會留在前景的終端機編輯器，例如 nvim、vim；包裝腳本型（如 `code -w`）不支援（分頁會被當成只剩 shell 而被取代）。編輯器還開著時再按一次會切到那個分頁；只剩 shell 就重開一個新分頁取代它。
 
 ## Herdr 社群
 

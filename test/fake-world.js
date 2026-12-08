@@ -37,6 +37,7 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
     getFailures: 0, // `hc get` fails (not JSON, exit 1) this many times
     connectResult: null, // replaces the answer of `hc connect`, to simulate it failing
     login: { editor: "", nvim: "/opt/homebrew/bin/nvim" }, // what the login shell reports for $EDITOR and `command -v nvim`
+    gitAt: {}, // folder -> stdout of `git rev-parse` there, for working out a repo from the open spaces
     onSleep: null, // (ms) => void
   };
   w.scripts.add("/mod/stop-flow.sh"); // the stop flow script shipped with the mod
@@ -126,7 +127,7 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
     return out(2, { error: { kind: "usage" } });
   };
 
-  w.exec = async (command, args) => {
+  w.exec = async (command, args, options) => {
     w.calls.push(["exec", command, ...args]);
     if (command === "sh" && args[1].includes("EDITOR=")) {
       // the login-shell lookup of $EDITOR and nvim
@@ -139,15 +140,22 @@ export function makeWorld({ folders = {}, stopFlow = (_env, target) => target &&
       const all = [...w.terminals.values()].map(full);
       return { code: 0, stdout: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { terminals: all } }) + "\n", stderr: "" };
     }
+    if (command === "git") {
+      // `git rev-parse --git-common-dir --show-toplevel` in a folder: what w.gitAt says about it, else not a repo
+      const out = w.gitAt[options?.cwd];
+      return out ? { code: 0, stdout: out, stderr: "" } : { code: 128, stdout: "", stderr: "not a git repository" };
+    }
     if (command === "open") return { code: 0, stdout: "", stderr: "" };
     throw new Error(`unexpected exec ${command}`);
   };
 
   w.files = {
-    listDirs: async (path) => w.folders[path.slice(SCRIPTS.length + 1)] ?? null,
+    listDirs: async (path) => (path === SCRIPTS ? Object.keys(w.folders) : w.folders[path.slice(SCRIPTS.length + 1)] ?? null),
     exists: async (path) => w.scripts.has(path),
     readText: async (path) => w.texts[path] ?? null,
-    writeText: async (path, text) => {
+    // Like Herdr's writeTextFile: the write is refused unless `expected` is what the file holds now (null: the file is new).
+    writeText: async (path, text, expected) => {
+      if ((w.texts[path] ?? null) !== expected) throw new Error(`stale snapshot: ${path}`);
       w.texts[path] = text;
       w.scripts.add(path);
     },

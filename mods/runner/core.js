@@ -59,7 +59,8 @@ const ENV_TEMPLATE = `# 這個 repo 所有指令共用的環境變數，啟動�
 # 檔案寫錯時，這次啟動會顯示意外結束，不會用壞掉的值繼續跑。
 # 不要放密碼或金鑰。
 `;
-const SHELLS = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "login"]);
+const GIT_READONLY_FLAGS = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+const SHELLS =new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "login"]);
 // The shell that reports the login environment ($EDITOR and PATH): the user's own when it is sh, bash or zsh, otherwise
 // (fish, tcsh, csh, ...) /bin/zsh, else /bin/sh, because those do not take `-lc` or `$0` the POSIX way. POSIX sh syntax.
 const LOGIN_SHELL = 's=${SHELL:-/bin/sh}; case "${s##*/}" in sh|bash|zsh) ;; *) s=/bin/zsh; [ -x "$s" ] || s=/bin/sh ;; esac; ';
@@ -71,6 +72,32 @@ const LOGIN_LOOKUP = LOGIN_SHELL + 'exec "$s" -lc \'printf "\\nEDITOR=%s\\n" "$E
 
 const POLL_MS = 500;
 const STOP_WAIT_MS = 120000; // the background flow needs 30 s + 5 s + 10 s at most; this is only a ceiling for waiting on it
+/**
+ * Which groups of the list are open. Other repos' folds are kept in the saved record (`read` and `write` the list of collapsed
+ * repo ids); the current repo is open whenever it becomes the current repo, and folding it lasts only until the current repo
+ * changes, so it is never written to the record. A repo with no record is open.
+ */
+export function createGroupFolds({ read, write }) {
+  let current = null;
+  let currentOpen = true;
+  return {
+    setCurrent(repo) {
+      if (repo === current) return;
+      current = repo;
+      currentOpen = true;
+    },
+    isOpen: (repo) => (repo === current ? currentOpen : !(read() ?? []).includes(repo)),
+    toggle(repo) {
+      if (repo === current) {
+        currentOpen = !currentOpen;
+        return;
+      }
+      const collapsed = read() ?? [];
+      write(collapsed.includes(repo) ? collapsed.filter((r) => r !== repo) : [...collapsed, repo]);
+    },
+  };
+}
+
 const PID_TRIES = 5;
 const PID_RETRY_MS = 100;
 
@@ -124,7 +151,7 @@ const parse = (r) => {
  * @param {object} deps
  * @param {(args: string[]) => Promise<{code:number,stdout:string,stderr:string}>} deps.hc
  * @param {(command: string, args: string[], options?: {cwd?: string, timeout?: number}) => Promise<{code:number,stdout:string,stderr:string}>} deps.exec
- * @param {{ listDirs(path: string): Promise<string[] | null>, exists(path: string): Promise<boolean>, readText(path: string): Promise<string | null>, writeText(path: string, text: string): Promise<void> }} deps.files
+ * @param {{ listDirs(path: string): Promise<string[] | null>, exists(path: string): Promise<boolean>, readText(path: string): Promise<string | null>, writeText(path: string, text: string, expected: string | null): Promise<void> }} deps.files
  * @param {(ms: number) => Promise<void>} deps.sleep
  * @param {string} deps.scriptsRoot  e.g. `${home}/.config/runner`
  * @param {string} deps.envWrapScript  the mod's run-with-env.sh: loads the two env files, then execs the start or stop script
@@ -195,29 +222,102 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     };
   }
 
-  // One group per other repo that has something running: its running runs, newest first (repo + root + command are what stop() needs).
-  // Groups are ordered by their newest run. Only running runs: no commands, nothing to start, no paths remembered (ADR 0001).
-  async function otherGroups(all, repo) {
-    const running = all
-      .filter((t) => t.labels["runner.repo"] !== repo && isRunning(t))
-      .sort((a, b) => (b.created_ms ?? 0) - (a.created_ms ?? 0));
-    const byRepo = new Map();
-    for (const t of running) {
-      const id = t.labels["runner.repo"];
-      if (!byRepo.has(id)) byRepo.set(id, []);
-      byRepo.get(id).push({ command: t.labels["runner.command"], root: t.labels["runner.root"], terminal: t.address, status: statusOf(t) });
+  // The first line of a script folder's `root` file (the repo's main worktree, ADR 0006), or null when there is none.
+  async function rootOf(repo) {
+    return (await files.readText(`${scriptsRoot}/${repo}/root`))?.split("\n")[0].trim() || null;
+  }
+
+  // Records the current repo's main worktree in its `root` file (ADR 0006): only for a configured repo that has a main worktree,
+  // and only when the file is missing or says something else.
+  async function recordRoot(ctx) {
+    if (!ctx?.mainRoot || !(await commandNames(ctx.repo)).length) return;
+    const file = `${scriptsRoot}/${ctx.repo}/root`;
+    // The write is refused unless the file still holds what was read (null when it is new), so the old text goes along.
+    // This is a note for later, so a refused write (another list rewrote it first) must not break the list.
+    const old = await files.readText(file);
+    if (old?.split("\n")[0].trim() === ctx.mainRoot) return;
+    await files.writeText(file, `${ctx.mainRoot}\n`, old).catch(() => null);
+  }
+
+  // The main worktree of `repo` as the open spaces show it: the first folder whose git repo has this id and a main worktree.
+  // `seen` caches what git said per folder, so several repos share one pass over the folders.
+  async function findRoot(repo, folders, seen) {
+    for (const cwd of folders) {
+      if (!seen.has(cwd)) {
+        const r = await exec("git", [...GIT_READONLY_FLAGS, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"], { cwd }).catch(() => null);
+        seen.set(cwd, r?.code === 0 ? parseGitPaths(r.stdout) : null);
+      }
+      const found = seen.get(cwd);
+      if (found?.repo === repo && found.mainRoot) return found.mainRoot;
     }
-    return Promise.all([...byRepo].map(async ([id, runs]) => ({ repo: id, displayName: await displayNameOf(id), current: false, runningCount: runs.length, runs })));
+    return null;
+  }
+
+  // One group per other repo: every repo with command folders, plus any repo that still has something running (script folder
+  // deleted), sorted by display name so the order never follows the runs. The rows are the main worktree's commands, with runs
+  // elsewhere (another worktree, or a command that is gone) as `runs`, newest first. The main worktree is the `root` file's path
+  // while that folder exists, else what `folders` (the open spaces' folders) show; when neither, starting is off (`missingRoot`).
+  async function otherGroups(all, repo, folders) {
+    const ids = new Set();
+    for (const id of (await files.listDirs(scriptsRoot)) ?? []) ids.add(id);
+    for (const t of all) if (isRunning(t)) ids.add(t.labels["runner.repo"]);
+    ids.delete(repo);
+    const groups = [];
+    const seen = new Map();
+    for (const id of ids) {
+      const names = await commandNames(id);
+      const recorded = await rootOf(id);
+      const usable = recorded && (await files.exists(recorded)) ? recorded : await findRoot(id, folders, seen);
+      // Runs are matched against the usable root, else the recorded one, so a run started there still shows.
+      const mainRoot = usable ?? recorded;
+      const canStart = Boolean(usable) && names.length > 0;
+      const ctx = { repo: id, root: mainRoot };
+      const onMain = (t) => t.labels["runner.root"] === mainRoot && names.includes(t.labels["runner.command"]);
+      const running = all.filter((t) => t.labels["runner.repo"] === id && isRunning(t));
+      const runs = running
+        .filter((t) => !onMain(t))
+        .sort((a, b) => (b.created_ms ?? 0) - (a.created_ms ?? 0))
+        .map((t) => ({ command: t.labels["runner.command"], root: t.labels["runner.root"], terminal: t.address, status: statusOf(t) }));
+      if (!names.length && !runs.length) continue;
+      groups.push({
+        repo: id,
+        displayName: await displayNameOf(id),
+        current: false,
+        root: usable ?? null,
+        runRoot: mainRoot, // where this group's rows look for runs (the usable root, else the recorded one): what a row stops in
+        missingRoot: usable || !names.length ? null : { path: recorded },
+        configured: names.length > 0,
+        runningCount: running.length,
+        // When 全部啟動 / 全部停止 have something to do: start needs a startable command and a usable root; stop reaches every worktree.
+        bulk: { start: canStart && names.some((n) => { const v = commandView(all, ctx, n); return v.actions.start && !v.conflict; }), stop: running.length > 0 || runs.length > 0 },
+        actions: { start: canStart, stop: true, viewOutput: true, openFolder: names.length > 0, editEnv: false, reconfigure: false },
+        commands: names.map((n) => { const v = commandView(all, ctx, n); return { ...v, actions: { ...v.actions, start: canStart && v.actions.start } }; }),
+        runs,
+      });
+    }
+    return groups.sort((a, b) => a.displayName.localeCompare(b.displayName) || a.repo.localeCompare(b.repo));
   }
 
   /**
-   * The popup's view model for the repo at `ctx = { repo, root }`: `{ repo, runningTotal, groups }`.
-   * `groups[0]` is always the current repo (`current: true`, `configured`, `commands`, `runningCount`), the rest are other repos
-   * (`current: false`, `runs`, `runningCount`). `runningTotal` counts every running run of every repo (for my-tabs).
+   * The list's view model for the repo at `ctx = { repo, root }` (null when the space has no git repo): `{ repo, runningTotal, groups }`.
+   * With a `ctx`, `groups[0]` is the current repo (`current: true`, `configured`, `commands`, `actions`, `bulk`, `runningCount`), then every
+   * other repo by display name (`current: false`): each configured repo with `commands` of its main worktree, and a repo that is no
+   * longer configured but still has runs (`configured: false`, no commands). Another repo's group also has `runs` elsewhere,
+   * `root` (the usable repo path, null when none), `runRoot` (where its rows look for runs: the usable root, else the recorded one),
+   * `missingRoot` (`{ path }` of a recorded path that is gone and could not be worked out, else null), `bulk` (`{ start, stop }`:
+   * whether 全部啟動 / 全部停止 have something to do), `actions` and `runningCount`.
+   * `pluginEnabled` says whether the personal-layer plugin is installed in this repo; the current repo's `actions.reconfigure` needs it.
+   * `runningTotal` counts every running run of every repo (for my-tabs).
    */
-  async function list(ctx) {
-    const names = await commandNames(ctx.repo);
+  async function list(ctx, { folders = [], pluginEnabled = false } = {}) {
     const all = await runs();
+    if (ctx) await recordRoot(ctx);
+    const mine = ctx ? [await currentGroup(all, ctx, pluginEnabled)] : [];
+    return { repo: ctx?.repo ?? null, runningTotal: runningCount(all), groups: [...mine, ...(await otherGroups(all, ctx?.repo, folders))] };
+  }
+
+  async function currentGroup(all, ctx, pluginEnabled) {
+    const names = await commandNames(ctx.repo);
     // A command folder deleted while its run is alive: still listed, marked removed, still stoppable. Runs of the repo's other
     // worktrees count too (their rows carry `root`, the worktree to stop it in), so the group's running count matches its rows.
     const pairs = new Map();
@@ -229,15 +329,18 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
       .sort((a, b) => a.command.localeCompare(b.command, undefined, { numeric: true }) || (a.root === ctx.root ? -1 : b.root === ctx.root ? 1 : a.root.localeCompare(b.root)))
       .map(({ command, root }) => ({ ...commandView(all, { repo: ctx.repo, root }, command), status: "removed", ...(root === ctx.root ? {} : { root }) }));
     const configured = names.length > 0 || removed.length > 0;
-    const mine = {
+    const commands = configured ? [...names.map((n) => commandView(all, ctx, n)), ...removed] : [];
+    return {
       repo: ctx.repo,
       displayName: await displayNameOf(ctx.repo),
       current: true,
       configured,
       runningCount: runningCount(all.filter((t) => t.labels["runner.repo"] === ctx.repo)),
-      commands: configured ? [...names.map((n) => commandView(all, ctx, n)), ...removed] : [],
+      // 全部啟動 / 全部停止 act on this worktree's rows only; an unconfigured repo has neither.
+      bulk: { start: commands.some((c) => !c.root && c.actions.start && !c.conflict), stop: commands.some((c) => !c.root && c.actions.stop) },
+      actions: { start: configured, stop: true, viewOutput: true, openFolder: configured, editEnv: configured, reconfigure: configured && pluginEnabled },
+      commands,
     };
-    return { repo: ctx.repo, runningTotal: runningCount(all), groups: [mine, ...(await otherGroups(all, ctx.repo))] };
   }
 
   /** Opens the repo's script folder in Finder. A folder that does not exist yet is not created: `{ ok: false, reason: "no-folder", path }`. */
@@ -270,22 +373,23 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
    * 編輯環境變數: makes sure the repo's `env` exists (comments only), then returns the Herdr commands that show it in the
    * space's `runner-env` tab: switch to the tab while its editor runs; otherwise open a new tab and close the old one
    * (opened first, so closing never takes the space's last tab). No editor at all opens Finder: `{ ok: false, reason }`.
-   * @param {{ space: {id: string, tabs: {id: string, name: string, named: boolean}[]}, panes: {tab: string, terminal: string | null}[] }} where
+   * `closeList` says whether the pop-up list closes afterwards; the side panel's list (`side`) stays, and the opened tab takes the keyboard.
+   * @param {{ space: {id: string, tabs: {id: string, name: string, named: boolean}[]}, panes: {tab: string, terminal: string | null}[], side?: boolean }} where
    */
-  async function editEnv(ctx, { space, panes }) {
+  async function editEnv(ctx, { space, panes, side = false }) {
     const file = envPath(ctx.repo);
     const folder = `${scriptsRoot}/${ctx.repo}`;
-    if (!(await files.exists(file))) await files.writeText(file, ENV_TEMPLATE);
+    if (!(await files.exists(file))) await files.writeText(file, ENV_TEMPLATE, null);
     const editor = await chooseEditor();
     if (!editor) {
       await exec("open", [folder]).catch(() => null);
       return { ok: false, reason: "找不到 nvim" };
     }
     const tab = space.tabs.find((x) => x.named && x.name === "runner-env");
-    if (tab && (await editorRunning(tab, panes))) return { ok: true, actions: [{ name: "tab.select", args: { id: tab.id } }] };
+    if (tab && (await editorRunning(tab, panes))) return { ok: true, closeList: !side, actions: [{ name: "tab.select", args: { id: tab.id } }] };
     const actions = [{ name: "tab.new", args: { name: "runner-env", space: space.id, folder, argv: ["sh", "-c", EDITOR_SCRIPT, "sh", editor, file] } }];
     if (tab) actions.push({ name: "tab.close", args: { id: tab.id, confirmed: true } });
-    return { ok: true, actions };
+    return { ok: true, closeList: !side, actions };
   }
 
   /**
@@ -300,8 +404,12 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     return { kind: "output", terminal: t.address, header: endHeader(t), text: read?.text ?? "" };
   }
 
-  /** Starts one command in the worktree `ctx.root`. Resolves `{ ok: true, terminal }` or `{ ok: false, reason, message? }`. */
+  /**
+   * Starts one command in the worktree `ctx.root`. Resolves `{ ok: true, terminal }` or `{ ok: false, reason, message? }`;
+   * `reason` is `no-root` (the repo path is unknown), `already-running`, `worktree-conflict` (with `conflict`) or `missing-script`.
+   */
   async function start(ctx, name) {
+    if (!ctx.root) return { ok: false, reason: "no-root" };
     const all = await runs();
     const mine = all.filter((t) => t.labels["runner.repo"] === ctx.repo && t.labels["runner.command"] === name && t.labels["runner.root"] === ctx.root);
     if (isAlive(statusOf(runOf(all, ctx, name)))) return { ok: false, reason: "already-running" };
@@ -411,14 +519,27 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
   /**
    * Stops every running command in reverse order, removed ones included, each only after the one before it has ended.
    * Every flow is handed off first, each told to wait for the previous one, so the order holds even if the popup closes.
+   * By default only `ctx.root`'s worktree is stopped; with `{ allWorktrees: true }` (another repo's group) every worktree's alive run of `ctx.repo` is.
    */
-  async function stopAll(ctx) {
-    // This worktree's rows only: removed rows of other worktrees (with a `root`) are stopped one by one from their own row.
-    const names = (await list(ctx)).groups[0].commands.filter((c) => !c.root).map((c) => c.name).reverse();
+  async function stopAll(ctx, { allWorktrees = false } = {}) {
+    let targets;
+    if (allWorktrees) {
+      // Another repo's group: every worktree's alive run, latest command first.
+      const seen = new Map();
+      for (const t of await runs()) {
+        const [repo, name, root] = [t.labels["runner.repo"], t.labels["runner.command"], t.labels["runner.root"]];
+        if (repo === ctx.repo && isAlive(statusOf(t))) seen.set(`${root}\n${name}`, { name, root });
+      }
+      targets = [...seen.values()].sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }) || a.root.localeCompare(b.root));
+    } else {
+      // This worktree's rows only: removed rows of other worktrees (with a `root`) are stopped one by one from their own row.
+      const names = (await list(ctx)).groups[0].commands.filter((c) => !c.root).map((c) => c.name).reverse();
+      targets = names.map((name) => ({ name, root: ctx.root }));
+    }
     const begun = [];
     let after;
-    for (const name of names) {
-      const r = await beginStop(ctx, name, after);
+    for (const { name, root } of targets) {
+      const r = await beginStop({ repo: ctx.repo, root }, name, after);
       if (r.ok) after = r.terminal;
       begun.push({ name, ...r });
     }

@@ -4,7 +4,7 @@ English | [繁體中文](README.zh-TW.md)
 
 A mod for Herdr App: `runner`.
 
-A popup that lists the commands of the repo your current space belongs to (API, admin site, database container...) and starts or stops each one with a button. The list is made of collapsible repo groups: the current repo first, then the other repos with their running runs. Every start is an `hc` background terminal, so no pane or tab opens. The list shows whether each run is still alive, crashed, or stopped by you, lists runs of other repos too, and lets you look at the output at any time. The popup's text is in Traditional Chinese.
+A list of every configured repo's commands (API, admin site, database container...) with a button to start or stop each one. It shows two ways: a **popup** you open when you want it, or a **side panel** that stays in the right-hand column of the Herdr App layout, under Files, Changes and Git Graph. The list is made of collapsible repo groups: the repo your current space belongs to first, then every other configured repo, so you can start or stop any of them from any space. Every start is an `hc` background terminal, so no pane or tab opens. The list shows whether each run is still alive, crashed, or stopped by you, and lets you look at the output at any time. Buttons are icons with tooltips. The list's text is in Traditional Chinese.
 
 ![Runner](preview.png)
 
@@ -14,7 +14,7 @@ A popup that lists the commands of the repo your current space belongs to (API, 
 - It only tracks runs it started itself. Things you start by hand in a terminal are not listed.
 - No restart on crash, no start at boot, no notification when a run ends, no port numbers or health checks (it only looks at whether the program listens on a TCP port, see Starting state).
 - After a reboot, background terminals are gone or ended; ended ones show as stopped or crashed, gone ones as not started, never as running.
-- The stop flow (your `stop.sh`, then Ctrl-C, then kill) runs in a background terminal of its own, so closing the popup does not interrupt it; `stop.sh` output is not shown.
+- The stop flow (your `stop.sh`, then Ctrl-C, then kill) runs in a background terminal of its own, so closing the list does not interrupt it; `stop.sh` output is not shown.
 
 ## Install
 
@@ -35,6 +35,17 @@ herdr-app do mod.open --name runner
 
 or bind it to a key or a button, for example `{ "command": "mod.open", "args": { "name": "runner" } }` in `keys.json`.
 
+### Side panel
+
+The side panel needs a layout that holds the runner block. The mod itself only asks for it by name:
+
+- block id `runner-list`, mod `runner`, props `{ "side": true }`;
+- put it in the same column as Files, Changes and Git Graph, as the lower of two children, both sized by `weight` (so the other one fills the column when one is hidden), and hidden by default.
+
+The herdr-beacon layout (a separate repo) is one (the right column is split into the upper stack of Files, Changes, Git Graph and the lower `runner-list`), and its `my-tabs` Runner button works with it. Without a layout block the list only shows as a popup. Whether the list shows in the side panel is the layout's own click record, which is one record for every space, so the list stays when you switch space and comes back after a restart.
+
+The display mode (popup or side panel) is `shared("runner.place")`: `"popup"` (the default) or `"side"`, one value for every space, kept across restarts. The toolbar at the top of the list changes it. The Runner button of beacon's `my-tabs` reads it: in side mode it shows or hides the side list, in popup mode it opens the popup.
+
 ## Script folder
 
 Commands come from a folder outside any repo, so nothing is committed:
@@ -44,6 +55,7 @@ Commands come from a folder outside any repo, so nothing is committed:
   <repo id>/               # the main worktree's folder name
     name                   # optional: the display name (first line)
     env                    # optional: environment variables shared by the repo's commands
+    root                   # the repo path: the main worktree's absolute path, written by runner
     10-db/                 # one folder per command; the folder name is the command name
       start.sh
       stop.sh              # optional
@@ -56,7 +68,16 @@ Commands come from a folder outside any repo, so nothing is committed:
 - `<repo id>` is the folder name of the repo's main worktree. A worktree space finds the same scripts through it, so a new worktree needs no setup.
 - Commands are listed, started and (in reverse) stopped in folder-name order. Put a number prefix on the folder (`10-db`, `20-api`) so dependencies start first.
 - A repo with no folder, or an empty one, shows "not configured".
-- `name`, `env` and the per-command `env` are files, not folders, so they are never listed as commands.
+- `name`, `env`, `root` and the per-command `env` are files, not folders, so they are never listed as commands.
+
+### Repo path
+
+`<repo id>/root` is one line: the absolute path of the repo's main worktree. It lets you start a repo's commands from a space that belongs to another repo, always in the main worktree. You do not write it by hand:
+
+- Opening the list from a space of a configured repo writes it (or updates it when the repo moved). An existing repo gets its `root` the first time you open the list in its space.
+- Setup and re-setup (`/home:runner-setup`) write it too.
+- A bare repo has no main worktree path, so it gets none.
+- If the recorded path no longer exists, runner first looks for the repo among the open spaces and uses that. If it finds nothing, start and start all are dimmed and the group says how to fix it (open the list once in that repo's space); stop and view output keep working, because they only use the run's own labels.
 
 ### Display name
 
@@ -87,13 +108,13 @@ How "serves" is decided (a small check terminal, started right after the run, lo
 - The foreground program is `docker`: entering it is enough (databases, SFTP).
 - `READY_WHEN=exec` in the command's `env` (or the repo's): the foreground program is no longer a shell, which is enough. A TCP LISTEN counts as well. The default is `READY_WHEN=listen`, the first two rules only.
 
-Once ready, the run keeps 運作中 even if it stops listening for a moment. The result is stored as the label `runner.ready=1` on the run's terminal, so it holds with the popup closed.
+Once ready, the run keeps 運作中 even if it stops listening for a moment. The result is stored as the label `runner.ready=1` on the run's terminal, so it holds with the list closed.
 
 A run stays 啟動中 forever when:
 
 - the program listens on no TCP port, is not `docker`, and the command does not declare `READY_WHEN=exec` (a background worker, for example);
 - it declares `READY_WHEN=exec` but `start.sh` ends with `exec` of a shell, or never gets to its `exec`, and nothing it started listens either (a failing build stays 啟動中 until it ends and shows crashed);
-- the check terminal could not be started (the popup says why);
+- the check terminal could not be started (the list says why);
 - runner could not read the run's pid (`no-pid`), so no check terminal was started for it;
 - the run was started before this version of the mod was installed: it has no check terminal and no `runner.ready`, so stop it and start it again to get 運作中.
 
@@ -124,7 +145,7 @@ For a command that never listens, put `READY_WHEN=exec` in its `env`, and end `s
 3. Five seconds after it finishes, if the program is still there, Runner sends Ctrl-C; ten seconds later, if it is still there, it kills it.
 4. Without `stop.sh` (or when the command's folder was deleted) it starts at step 3 immediately.
 
-A run that ended after you pressed stop is shown as "stopped", whatever its exit code. Ctrl-C usually ends a run with signal 2 and no exit code, so the popup shows the signal. A run that ended without you stopping it is shown as "crashed" with its exit code (or the signal).
+A run that ended after you pressed stop is shown as "stopped", whatever its exit code. Ctrl-C usually ends a run with signal 2 and no exit code, so the list shows the signal. A run that ended without you stopping it is shown as "crashed" with its exit code (or the signal).
 
 ### Example: a hand-written pair
 
@@ -162,15 +183,17 @@ rm -f "$RUNNER_ROOT/.server.lock"
 
 ## Use
 
-- The list is a stack of repo groups. Each group's title is the display name and the number of running runs; click the title to fold or unfold it. The current repo's group comes first and is expanded every time the popup opens; a folded other repo stays folded after closing the popup and restarting the App.
-- In the current repo's group: one row per command: a status dot, the name, the status (starting, running, stopped, crashed with the exit code, never started) and a start or stop button.
+- **Toolbar** at the top, always visible (also in a space with no git repo): "Runner" and the running total of every repo on the left, icon buttons on the right. In the popup: "move to side panel" (closes the popup, shows the side list, remembers side). In the side panel: "move back to popup" (hides the side list, remembers popup) and "collapse" (hides only the side list; Files and the rest are untouched). The right column folds away only when both its parts are hidden. The body under the toolbar scrolls.
+- The list is a stack of repo groups: the current repo first (the repo of your current space, if it has one; in the side panel it follows the space you switch to and is expanded each time it becomes current), then every other configured repo by display name. A space with no git repo simply has no current repo group; no error. A repo that is running but is no longer configured is still listed, with its running runs only. A group's title is the display name and the number of running runs; click the title to fold or unfold it. A folded other repo stays folded after closing the list and restarting the App; a repo with no record is expanded.
+- Buttons are icons with tooltips. The group title has start all, stop all and "⋯" on its right (pressing them does not fold the group; no confirmation; dimmed when there is nothing to do). Their tooltips name the scope: start all runs in the main worktree (other repo) or this worktree (current repo); stop all stops this worktree (current repo) or every worktree (other repo). "⋯" opens a row of text buttons under the title and closes again on a second press or after choosing: re-setup, open script folder and edit environment variables for the current repo, open script folder only for another repo.
+- A command row has a status dot, the name, the worktree folder name (the full path in its tooltip), a short status (starting, running, stopped, crashed, never started; a crashed run's exit code or signal is in the tooltip), a view-output icon (not for a never-started command) and a start or stop icon.
 - Start all and stop all work in folder order and in reverse. Start all skips what is already running.
-- If the same command runs in another worktree of the repo, the row says so and offers "stop that one, start this one".
+- You can start and stop any configured repo from any space; a start always runs in the repo's main worktree (see Repo path). Start, stop, start all, stop all, view output and open script folder work on another repo's group; edit environment variables, re-setup and setup only exist on the current repo's group.
+- If the same command runs in another worktree of the repo, the row reads "running in <folder>" with a swap icon (tooltip "stop that one, start this one"). For another repo, runs outside its main worktree are listed on their own rows with the worktree named; you can stop them and view their output.
 - The output button opens Herdr's peek for a running command, and a read-only text window (scrollable, with a copy-all button) for an ended one.
-- The groups of other repos list only their running runs (no commands to start), each with a stop button.
-- A repo with no commands shows a setup button. It opens a `runner-setup` tab running Claude Code with `/home:runner-setup`, which needs the author's personal-layer plugin. Without it, write the scripts by hand as above.
+- A repo with no commands shows a setup button. It opens a `runner-setup` tab running Claude Code with `/home:runner-setup`, which needs the author's personal-layer plugin. Without it, write the scripts by hand as above. Other repos' groups are still listed.
 - The open-script-folder button opens the repo's script folder in Finder.
-- The edit-environment-variables button (on a configured repo) creates `<repo id>/env` with only explanatory comments if it is missing, then opens it in a `runner-env` tab of the current space with the script folder as working directory, and closes the popup. The editor is, in order: `$EDITOR` of your login shell (if that shell is not sh, bash or zsh, for example fish or tcsh, `/bin/zsh` is asked for the login environment instead), then `nvim`, then, if neither exists, Finder opens the script folder and the popup says nvim was not found. `$EDITOR` must be a terminal editor that stays in the foreground, such as nvim or vim; a wrapper script such as `code -w` is not supported (the tab would be taken for a bare shell and replaced). Pressing the button again switches to the tab while the editor is still running; if only a shell is left, a fresh tab replaces it.
+- The edit-environment-variables button (on a configured repo) creates `<repo id>/env` with only explanatory comments if it is missing, then opens it in a `runner-env` tab of the current space with the script folder as working directory, and closes the popup (in the side panel the list stays and the keyboard goes to the editor's tab). The editor is, in order: `$EDITOR` of your login shell (if that shell is not sh, bash or zsh, for example fish or tcsh, `/bin/zsh` is asked for the login environment instead), then `nvim`, then, if neither exists, Finder opens the script folder and the list says nvim was not found. `$EDITOR` must be a terminal editor that stays in the foreground, such as nvim or vim; a wrapper script such as `code -w` is not supported (the tab would be taken for a bare shell and replaced). Pressing the button again switches to the tab while the editor is still running; if only a shell is left, a fresh tab replaces it.
 
 ## Herdr community
 

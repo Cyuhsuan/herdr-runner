@@ -352,7 +352,8 @@ test("the view model lists running runs of other repos with repo, command and ro
   other(w, "shop", "6-old", { state: "finished" });
   const [, shop, ...rest] = (await runner(w).list(ctx)).groups;
   assert.equal(rest.length, 0);
-  assert.deepEqual(shop, { repo: "shop", displayName: "shop", current: false, runningCount: 1, runs: [{ command: "5-web", root: "/work/shop", terminal: t.address, status: "starting" }] });
+  assert.equal(shop.runningCount, 1);
+  assert.deepEqual(shop.runs, [{ command: "5-web", root: "/work/shop", terminal: t.address, status: "starting" }]);
 });
 
 test("other repos are listed even when this repo is unconfigured, and can be stopped", async () => {
@@ -677,7 +678,7 @@ test("the name file is a file, so it is not a command", async () => {
   assert.deepEqual(view.commands.map((c) => c.name), ["1-db"]);
 });
 
-test("the current repo's group comes first, the other repos follow, newest run first", async () => {
+test("the current repo's group comes first, the other repos follow by name, newest run first within a group", async () => {
   const w = makeWorld({ folders: { api: ["1-db"] } });
   other(w, "blog", "2-web");
   other(w, "shop", "5-web");
@@ -688,14 +689,14 @@ test("the current repo's group comes first, the other repos follow, newest run f
   assert.deepEqual(groups[1].runs.map((x) => x.command), ["3-api", "2-web"]);
 });
 
-test("another repo's group holds only running runs: no commands, no ended runs, and none when nothing runs", async () => {
-  const w = makeWorld({ folders: { api: ["1-db"], shop: ["5-web", "6-old"] } });
+test("a repo without command folders shows only its running runs: no ended runs, and no group when nothing runs", async () => {
+  const w = makeWorld({ folders: { api: ["1-db"] } });
   other(w, "shop", "5-web");
   other(w, "shop", "6-old", { state: "finished" });
   other(w, "blog", "2-web", { state: "finished" });
   const groups = (await runner(w).list(ctx)).groups;
   assert.deepEqual(groups.map((g) => g.repo), ["api", "shop"]);
-  assert.equal("commands" in groups[1], false);
+  assert.deepEqual(groups[1].commands, []);
   assert.deepEqual(groups[1].runs.map((x) => x.command), ["5-web"]);
 });
 
@@ -716,7 +717,7 @@ test("an unconfigured current repo is still the first group, with no commands, b
   const w = makeWorld();
   other(w, "shop", "5-web");
   const groups = (await runner(w).list(ctx)).groups;
-  assert.deepEqual(groups.map((g) => [g.repo, g.configured ?? null]), [["api", false], ["shop", null]]);
+  assert.deepEqual(groups.map((g) => [g.repo, g.configured]), [["api", false], ["shop", false]]);
   assert.deepEqual(groups[0].commands, []);
   assert.equal(groups[0].runningCount, 0);
 });
@@ -801,7 +802,7 @@ test("editEnv writes a comment-only repo env file when none exists, and leaves a
 test("editEnv picks the login $EDITOR, else nvim, else opens Finder with a 找不到 nvim hint", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   w.login = { editor: "code -w", nvim: "/opt/homebrew/bin/nvim" };
-  assert.deepEqual(await runner(w).editEnv(ctx, none), { ok: true, actions: [tabNew("code -w")] });
+  assert.deepEqual(await runner(w).editEnv(ctx, none), { ok: true, closeList: true, actions: [tabNew("code -w")] });
   w.login = { editor: "", nvim: "/opt/homebrew/bin/nvim" };
   assert.deepEqual((await runner(w).editEnv(ctx, none)).actions, [tabNew("nvim")]);
   w.login = { editor: "", nvim: "" };
@@ -816,7 +817,7 @@ test("editEnv: a runner-env tab whose editor is still running is switched to", a
   const t = w.add({});
   t.fgName = "nvim";
   const r = await runner(w).editEnv(ctx, { space: SPACE([envTab]), panes: [{ tab: "tb", terminal: t.address }] });
-  assert.deepEqual(r, { ok: true, actions: [{ name: "tab.select", args: { id: "tb" } }] });
+  assert.deepEqual(r, { ok: true, closeList: true, actions: [{ name: "tab.select", args: { id: "tb" } }] });
 });
 
 test("editEnv: a runner-env tab left with only a shell or a finished terminal is replaced by a new one", async () => {
@@ -899,7 +900,7 @@ test("editEnv: when hc cannot tell what the runner-env tab runs, it switches to 
   t.fgName = "nvim";
   w.getFailures = 1;
   const r = await runner(w).editEnv(ctx, { space: SPACE([envTab]), panes: [{ tab: "tb", terminal: t.address }] });
-  assert.deepEqual(r, { ok: true, actions: [{ name: "tab.select", args: { id: "tb" } }] });
+  assert.deepEqual(r, { ok: true, closeList: true, actions: [{ name: "tab.select", args: { id: "tb" } }] });
 });
 
 test("the env template says the file is bash, and which run reads which values", async () => {
