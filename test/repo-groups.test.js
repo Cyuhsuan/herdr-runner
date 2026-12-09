@@ -1,11 +1,9 @@
 // Side-panel ticket 01: the list holds every configured repo, not only the ones with something running.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeWorld, SCRIPTS, ctx, runner, labelled } from "./fake-world.js";
+import { makeWorld, SCRIPTS, ctx, runner, labelled, lab, setRoot } from "./fake-world.js";
 
-const lab = (repo, command, root, extra = {}, over = {}) => ({ labels: { "runner.repo": repo, "runner.command": command, "runner.root": root, ...extra }, ...over });
 // The `root` file (ADR 0006): one line, the repo's main worktree.
-const setRoot = (w, repo, root) => { w.texts[`${SCRIPTS}/${repo}/root`] = `${root}\n`; w.scripts.add(root); };
 const groupsOf = async (w, c = ctx) => (await runner(w).list(c)).groups;
 
 test("every configured repo is a group, even with nothing running", async () => {
@@ -99,26 +97,26 @@ test("running counts per group and the running total keep their rules", async ()
 // Side-panel ticket 03: when 全部啟動 / 全部停止 have something to do.
 test("current repo: 全部啟動 needs a startable command, 全部停止 a running one in this worktree", async () => {
   const w = makeWorld({ folders: { api: ["1-db", "2-web"] } });
-  assert.deepEqual((await groupsOf(w))[0].bulk, { start: true, stop: false });
+  assert.deepEqual((await groupsOf(w))[0].bulk, { start: true, stop: false, restart: false });
   labelled(w, "1-db");
-  assert.deepEqual((await groupsOf(w))[0].bulk, { start: true, stop: true });
+  assert.deepEqual((await groupsOf(w))[0].bulk, { start: true, stop: true, restart: true });
   labelled(w, "2-web");
-  assert.deepEqual((await groupsOf(w))[0].bulk, { start: false, stop: true });
+  assert.deepEqual((await groupsOf(w))[0].bulk, { start: false, stop: true, restart: true });
 });
 
 test("an unconfigured current repo has neither bulk action", async () => {
   const w = makeWorld({ folders: { shop: ["5-web"] } });
-  assert.deepEqual((await groupsOf(w))[0].bulk, { start: false, stop: false });
+  assert.deepEqual((await groupsOf(w))[0].bulk, { start: false, stop: false, restart: false });
 });
 
 test("another repo: 全部停止 covers a run in any worktree, 全部啟動 needs a usable root and an idle command", async () => {
   const w = makeWorld({ folders: { api: ["1-db"], shop: ["5-web"] } });
   setRoot(w, "shop", "/work/shop");
-  assert.deepEqual((await groupsOf(w))[1].bulk, { start: true, stop: false });
+  assert.deepEqual((await groupsOf(w))[1].bulk, { start: true, stop: false, restart: false });
   w.add(lab("shop", "5-web", "/wt/other"));
   assert.equal((await groupsOf(w))[1].bulk.stop, true);
   w.add(lab("shop", "5-web", "/work/shop"));
-  assert.deepEqual((await groupsOf(w))[1].bulk, { start: false, stop: true });
+  assert.deepEqual((await groupsOf(w))[1].bulk, { start: false, stop: true, restart: true });
 });
 
 test("全部啟動 is off when every idle command is already running in another worktree", async () => {
@@ -126,9 +124,9 @@ test("全部啟動 is off when every idle command is already running in another 
   setRoot(w, "shop", "/work/shop");
   labelled(w, "1-db");
   labelled(w, "2-web", { "runner.root": "/work/api-wt2", "runner.pid": "77" }, { pid: 77 });
-  assert.deepEqual((await groupsOf(w))[0].bulk, { start: false, stop: true });
+  assert.deepEqual((await groupsOf(w))[0].bulk, { start: false, stop: true, restart: true });
   w.add(lab("shop", "5-web", "/wt/other", { "runner.pid": "9" }, { pid: 9 }));
-  assert.deepEqual((await groupsOf(w))[1].bulk, { start: false, stop: true });
+  assert.deepEqual((await groupsOf(w))[1].bulk, { start: false, stop: true, restart: false });
 });
 
 test("the current repo's reconfigure action needs the plugin, like the pop-up's 「⋯」 does", async () => {
@@ -141,5 +139,5 @@ test("the current repo's reconfigure action needs the plugin, like the pop-up's 
 
 test("another repo whose root is not found cannot start all", async () => {
   const w = makeWorld({ folders: { api: ["1-db"], shop: ["5-web"] } });
-  assert.deepEqual((await groupsOf(w))[1].bulk, { start: false, stop: false });
+  assert.deepEqual((await groupsOf(w))[1].bulk, { start: false, stop: false, restart: false });
 });

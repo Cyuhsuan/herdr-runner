@@ -98,6 +98,7 @@ export default class Runner extends View {
     this.ctx = null;
     this.view = null;
     this.busy = new Set(); // commands being started or stopped
+    this.restartingAll = false; // 全部重新啟動 is running (the pop-up list says closing it leaves the commands stopped)
     this.error = "";
     this.seen = "";
     this.menuOpen = null; // repo id whose 「⋯」 row is expanded; not saved
@@ -195,10 +196,11 @@ export default class Runner extends View {
     });
   }
 
-  // 全部啟動 / 全部停止 run the whole list in order; busy key "*" blocks a second press.
+  // 全部啟動 / 全部停止 / 全部重新啟動 run the whole list in order; busy key "*" blocks a second press.
   actAll(verb, cx, g) {
     if (this.busy.size) return;
     this.busy.add("*");
+    this.restartingAll = verb === "restart";
     this.error = "";
     cx.notify();
     cx.spawn(async (cx) => {
@@ -206,7 +208,8 @@ export default class Runner extends View {
         const runner = makeRunner(cx);
         // Another repo's group acts on its main worktree to start and on every worktree to stop; the current repo on this worktree.
         const target = g.current ? this.ctx : { repo: g.repo, root: g.root };
-        const results = await (verb === "start" ? runner.startAll(target) : runner.stopAll(target, { allWorktrees: !g.current }));
+        // 全部重新啟動 only counts the main worktree's runs of another repo, so it takes no allWorktrees.
+        const results = await (verb === "start" ? runner.startAll(target) : verb === "restart" ? runner.restartAll(target) : runner.stopAll(target, { allWorktrees: !g.current }));
         const failed = results.filter((r) => !r.ok && !r.skipped);
         const unchecked = results.filter((r) => r.ok && r.readyCheck);
         if (failed.length || unchecked.length) {
@@ -219,6 +222,7 @@ export default class Runner extends View {
       } catch (e) {
         this.error = e.message;
       }
+      this.restartingAll = false;
       this.busy.delete("*");
       cx.notify();
     });
@@ -433,7 +437,7 @@ export default class Runner extends View {
       .child(svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(t.muted));
   }
 
-  // One command row: dot, name, worktree folder name, short status, 看輸出, 啟動 or 停止. `g` is the group it belongs to.
+  // One command row: dot, name, worktree folder name, short status, 看輸出, 重新啟動, 啟動 or 停止. `g` is the group it belongs to.
   row(t, c, g) {
     const color = statusColor(t, c.status);
     const repo = g.current ? undefined : g.repo;
@@ -456,6 +460,7 @@ export default class Runner extends View {
       .when(c.root, (el) => el.child(div().id(`wt-${id}`).max_w(72).truncate().text_size(11).text_color(t.muted).tooltip(c.root).child(baseName(c.root))))
       .child(div().id(`st-${id}`).flex_none().text_size(12).text_color(color).tooltip(statusTip(c)).child(statusText(c)))
       .when(c.status !== "idle", (el) => el.child(this.iconButton(t, `out-${id}`, "terminal", "看輸出", (_e, cx) => this.viewOutput(c.name, cx, root, repo))))
+      .when(c.actions.restart, (el) => el.child(this.iconButton(t, `restart-${id}`, "rotate-cw", "重新啟動", (_e, cx) => this.act(c.name, "restart", cx, root, repo), busy)))
       .child(verb === "stop"
         ? this.iconButton(t, `btn-${id}`, "square", "停止", (_e, cx) => this.act(c.name, verb, cx, root, repo), busy)
         : this.iconButton(t, `btn-${id}`, "play", "啟動", (_e, cx) => this.act(c.name, verb, cx, root, repo), busy || !startable));
@@ -485,7 +490,9 @@ export default class Runner extends View {
   groupHeader(t, g, items) {
     const all = !g.current || g.configured;
     const busy = this.busy.has("*");
-    const [startTip, stopTip] = g.current ? ["全部啟動（這個 worktree）", "全部停止（這個 worktree）"] : ["全部啟動（主 worktree）", "全部停止（所有 worktree）"];
+    const [startTip, stopTip, restartTip] = g.current
+      ? ["全部啟動（這個 worktree）", "全部停止（這個 worktree）", "全部重新啟動（這個 worktree）"]
+      : ["全部啟動（主 worktree）", "全部停止（所有 worktree）", "全部重新啟動（主 worktree）"];
     return h_flex()
       .id(`group-${g.repo}`)
       .items_center()
@@ -507,7 +514,8 @@ export default class Runner extends View {
       )
       .when(all, (el) => el
         .child(this.iconButton(t, `start-all-${g.repo}`, "play", startTip, (_e, cx) => this.actAll("start", cx, g), busy || !g.bulk.start))
-        .child(this.iconButton(t, `stop-all-${g.repo}`, "square", stopTip, (_e, cx) => this.actAll("stop", cx, g), busy || !g.bulk.stop)))
+        .child(this.iconButton(t, `stop-all-${g.repo}`, "square", stopTip, (_e, cx) => this.actAll("stop", cx, g), busy || !g.bulk.stop))
+        .child(this.iconButton(t, `restart-all-${g.repo}`, "rotate-cw", restartTip, (_e, cx) => this.actAll("restart", cx, g), busy || !g.bulk.restart)))
       .when(items.length > 0, (el) => el.child(this.iconButton(t, `more-${g.repo}`, "ellipsis", "更多", (_e, cx) => { this.menuOpen = this.menuOpen === g.repo ? null : g.repo; cx.notify(); })));
   }
 
@@ -603,6 +611,7 @@ export default class Runner extends View {
       .text_size(13)
       .child(this.toolbar(t))
       .child(div().id("runner-scroll").flex_1().min_h(0).overflow_y_scrollbar().child(this.body(t, cx)))
+      .when(!side && this.restartingAll, (el) => el.child(div().text_size(12).text_color(t.muted).child("重新啟動中，收起清單會停在已停止")))
       .when(Boolean(this.error), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.error)));
   }
 }

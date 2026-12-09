@@ -17,6 +17,10 @@ export const runner = (w) => createRunner({ hc: w.hc, exec: w.exec, files: w.fil
 // A runner-labelled terminal of the current repo and worktree.
 export const labelled = (w, command, extra = {}, over = {}) =>
   w.add({ labels: { "runner.repo": "api", "runner.command": command, "runner.root": ROOT, ...extra }, ...over });
+// A terminal of any repo, worktree and command.
+export const lab = (repo, command, root, extra = {}, over = {}) => ({ labels: { "runner.repo": repo, "runner.command": command, "runner.root": root, ...extra }, ...over });
+// Writes a repo's `root` file (the path it points at); `exists` false leaves the folder missing.
+export const setRoot = (w, repo, root, exists = true) => { w.texts[`${SCRIPTS}/${repo}/root`] = `${root}\n`; if (exists) w.scripts.add(root); };
 // The current repo's group, first in the view model.
 export const current = async (w) => (await runner(w).list(ctx)).groups[0];
 

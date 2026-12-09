@@ -25,7 +25,7 @@ test("a starting run can be stopped but not started", async () => {
   const w = makeWorld({ folders: { api: ["10-db"] } });
   const t = labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55 });
   const [c] = (await current(w)).commands;
-  assert.deepEqual(c.actions, { start: false, stop: true });
+  assert.deepEqual(c.actions, { start: false, stop: true, restart: true });
   assert.equal(c.terminal, t.address);
 });
 

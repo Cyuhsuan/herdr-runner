@@ -235,3 +235,29 @@ Each ticket under `.scratch/runner/issues/` adds its own lines here.
 
 - README, README.zh-TW and this RECIPE describe the popup and the side panel with the toolbar, every configured repo listed and operable from any space, the repo path (`root`), icon buttons with tooltips and the layout it needs (block `runner-list`, props `{ "side": true }`, `shared("runner.place")`). (Checked.)
 - [ ] `preview.png` is a screenshot of the list taken in Herdr after installing (Put off by the user on 2026-12-08: the current image still shows the older layout.)
+
+### Restart, ticket 01: restart one command (`.scratch/restart/issues/01-restart-one-command.md`)
+
+- `node --test` passes, including `test/restart.test.js` (availability of 重新啟動 per status, removed rows and other repo groups; stop then start in the same worktree; a failed stop does not start; a failed start reports its reason). (Checked.)
+- [ ] A running or starting row has a 24px 重新啟動 button (Lucide `rotate-cw`) between 看輸出 and 停止, tooltip 「重新啟動」; rows that are not running, removed rows and other-repo rows away from the main worktree show none. (Waiting for manual check in Herdr.)
+- [ ] Pressing it on a real repo's command stops it, starts it again in the same worktree, and an env variable changed beforehand takes effect; no confirmation. (Waiting for manual check in Herdr.)
+- [ ] While it runs, only that row's buttons are greyed; the other rows work as usual. (Waiting for manual check in Herdr.)
+- [ ] A failed stop or start shows 「<command>：<reason>」 at the bottom of the list. (Waiting for manual check in Herdr.)
+- [ ] From another repo's group the new run is in its main worktree. (Waiting for manual check in Herdr.)
+- [ ] The pop-up and the side panel behave the same, and the row does not break at 280px. (Waiting for manual check in Herdr.)
+
+### Restart, ticket 02: restart all (`.scratch/restart/issues/02-restart-all.md`)
+
+- `herdr-app check mods/runner` passes and `node --test` passes, including `test/restart.test.js` (only commands running at the press, current repo skips another worktree's run, another repo only the main worktree's runs, removed rows left alone, reverse stop then ordered start, failed stop not started, failed start does not hold back the next, `bulk.restart`). (Checked.)
+- [ ] The group title has four buttons: 全部啟動, 全部停止, 全部重新啟動 (same `rotate-cw` icon, tooltip 「全部重新啟動（這個 worktree）」 or 「全部重新啟動（主 worktree）」), 「⋯」; greyed when nothing can restart, hidden for an unconfigured current repo. (Waiting for manual check in Herdr.)
+- [ ] While it runs every button of the list is greyed, no single action can start it, no confirmation; failures and 檢查終端機 notes join into one line at the bottom. (Waiting for manual check in Herdr.)
+- [ ] In the pop-up list the bottom shows 「重新啟動中，收起清單會停在已停止」 until it is done; not in the side panel, not for one command's restart. Esc mid-way leaves the targets 已停止 and 全部啟動 brings them back. (Waiting for manual check in Herdr.)
+- [ ] On a real repo, commands that were stopped are not started, order is right; from another repo's group only the main worktree's runs move. (Waiting for manual check in Herdr.)
+- [ ] At 280px the group title does not break (the display name truncates earlier). (Waiting for manual check in Herdr.)
+
+### Restart, ticket 03: documentation and acceptance (`.scratch/restart/issues/03-docs-and-acceptance.md`)
+
+- README, README.zh-TW and this RECIPE describe 重新啟動 and 全部重新啟動 (where each button is and when it shows, scope for the current repo and other repos, closing the popup mid-way stops at 已停止), with the terms of `GLOSSARY.md`; the "automatic restart" out-of-scope line in README.zh-TW reads 自動重新啟動. (Checked.)
+- `node --test` passes and `herdr-app check mods/runner` passes. (Checked.)
+- [ ] `preview.png` shows one more button on a command row and on a group title. (Not done: the file is not in the repo and is put off with the side panel's one; needs a screenshot taken in Herdr.)
+- [ ] Run every manual item of Restart tickets 01 and 02 above in Herdr once. (Waiting for manual check in Herdr; the step list is in the ticket's Answer.)

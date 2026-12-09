@@ -297,7 +297,7 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
       terminal: t?.address ?? null,
       finishedMs: t?.finished_ms ?? null,
       conflict: isAlive(status) ? null : conflictOf(all, ctx, name),
-      actions: { start: !isAlive(status), stop: isAlive(status) },
+      actions: { start: !isAlive(status), stop: isAlive(status), restart: isAlive(status) },
     };
   }
 
@@ -368,9 +368,9 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
         configured: names.length > 0,
         runningCount: running.length,
         // When 全部啟動 / 全部停止 have something to do: start needs a startable command and a usable root; stop reaches every worktree.
-        bulk: { start: canStart && names.some((n) => { const v = commandView(all, ctx, n); return v.actions.start && !v.conflict; }), stop: running.length > 0 || runs.length > 0 },
+        bulk: { start: canStart && names.some((n) => { const v = commandView(all, ctx, n); return v.actions.start && !v.conflict; }), stop: running.length > 0 || runs.length > 0, restart: canStart && names.some((n) => commandView(all, ctx, n).actions.restart) },
         actions: { start: canStart, stop: true, viewOutput: true, openFolder: names.length > 0, editEnv: names.length > 0, reconfigure: false },
-        commands: names.map((n) => { const v = commandView(all, ctx, n); return { ...v, actions: { ...v.actions, start: canStart && v.actions.start } }; }),
+        commands: names.map((n) => { const v = commandView(all, ctx, n); return { ...v, actions: { ...v.actions, start: canStart && v.actions.start, restart: canStart && v.actions.restart } }; }),
         runs,
       });
     }
@@ -406,7 +406,7 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     }
     const removed = [...pairs.values()]
       .sort((a, b) => a.command.localeCompare(b.command, undefined, { numeric: true }) || (a.root === ctx.root ? -1 : b.root === ctx.root ? 1 : a.root.localeCompare(b.root)))
-      .map(({ command, root }) => ({ ...commandView(all, { repo: ctx.repo, root }, command), status: "removed", ...(root === ctx.root ? {} : { root }) }));
+      .map(({ command, root }) => ({ ...commandView(all, { repo: ctx.repo, root }, command), status: "removed", actions: { start: false, stop: true, restart: false }, ...(root === ctx.root ? {} : { root }) }));
     const configured = names.length > 0 || removed.length > 0;
     const commands = configured ? [...names.map((n) => commandView(all, ctx, n)), ...removed] : [];
     return {
@@ -416,7 +416,7 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
       configured,
       runningCount: runningCount(all.filter((t) => t.labels["runner.repo"] === ctx.repo)),
       // 全部啟動 / 全部停止 act on this worktree's rows only; an unconfigured repo has neither.
-      bulk: { start: commands.some((c) => !c.root && c.actions.start && !c.conflict), stop: commands.some((c) => !c.root && c.actions.stop) },
+      bulk: { start: commands.some((c) => !c.root && c.actions.start && !c.conflict), stop: commands.some((c) => !c.root && c.actions.stop), restart: commands.some((c) => !c.root && c.actions.restart) },
       actions: { start: configured, stop: true, viewOutput: true, openFolder: configured, editEnv: names.length > 0, reconfigure: configured && pluginEnabled },
       commands,
     };
@@ -528,10 +528,13 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
     return undefined;
   }
 
-  // Gone only when hc says so (finished, or no such terminal). A failed call says nothing, so the run counts as still there.
+  // Gone only when hc says so (finished, no such terminal, or a kept-as-tab terminal whose foreground is no longer the
+  // run: the same rule as isRunning). A failed call says nothing, so the run counts as still there.
   async function isGone(address) {
     const o = parse(await hc(["get", "--json", address]));
-    return o?.state === "finished" || o?.error?.kind === "not_found";
+    if (o?.state === "finished" || o?.error?.kind === "not_found") return true;
+    const pid = o?.labels?.["runner.pid"];
+    return o?.state === "live" && pid !== undefined && Number(pid) !== o.foreground?.pid;
   }
 
   /**
@@ -616,10 +619,15 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
       const names = (await list(ctx)).groups[0].commands.filter((c) => !c.root).map((c) => c.name).reverse();
       targets = names.map((name) => ({ name, root: ctx.root }));
     }
+    return stopTargets(ctx.repo, targets);
+  }
+
+  /** Hands every target's stop flow off in order (each waiting for the one before), then waits for each to end. */
+  async function stopTargets(repo, targets) {
     const begun = [];
     let after;
     for (const { name, root } of targets) {
-      const r = await beginStop({ repo: ctx.repo, root }, name, after);
+      const r = await beginStop({ repo, root }, name, after);
       if (r.ok) after = r.terminal;
       begun.push({ name, ...r });
     }
@@ -634,12 +642,39 @@ export function createRunner({ hc, exec, files, sleep, scriptsRoot, stopFlowScri
   /** "Stop that one, start this one": the other worktree's whole stop flow finishes first, then this worktree starts. */
   async function stopThenStart(ctx, name) {
     const conflict = conflictOf(await runs(), ctx, name);
-    if (conflict) {
-      const stopped = await stop({ repo: ctx.repo, root: conflict.root }, name);
-      if (!stopped.ok) return stopped;
-    }
-    return start(ctx, name);
+    return conflict ? stopThenStartIn({ repo: ctx.repo, root: conflict.root }, ctx, name) : start(ctx, name);
   }
 
-  return { list, commandNames, start, stop, startAll, stopAll, stopThenStart, viewOutput, openScriptDir, readEnvWindow, saveEnvWindow };
+  /** Stops `name` in `stopCtx`'s worktree, waits for it to end, and only then starts it in `startCtx`'s; a failed stop is returned as is. */
+  async function stopThenStartIn(stopCtx, startCtx, name) {
+    const stopped = await stop(stopCtx, name);
+    return stopped.ok ? start(startCtx, name) : stopped;
+  }
+
+  /** 重新啟動: the command's whole stop flow, then a start in the same worktree. Resolves like `stop` on a failed stop, like `start` otherwise. */
+  function restart(ctx, name) {
+    return stopThenStartIn(ctx, ctx, name);
+  }
+
+  /**
+   * 全部重新啟動: the commands that can be restarted right now (decided once, at the press) in `ctx`'s worktree. All are stopped in
+   * reverse order and ended first; then each one whose stop worked is started, in order, without waiting for any to become ready.
+   * A failed stop is reported and not started; a failed start does not hold back the next. Results are in command order.
+   */
+  async function restartAll(ctx) {
+    const names = (await list(ctx)).groups[0].commands.filter((c) => !c.root && c.actions.restart).map((c) => c.name);
+    const stopped = new Map((await stopTargets(ctx.repo, [...names].reverse().map((name) => ({ name, root: ctx.root })))).map((r) => [r.name, r]));
+    const results = [];
+    for (const name of names) {
+      const s = stopped.get(name);
+      if (!s.ok) results.push(s);
+      else {
+        try { results.push({ name, ...(await start(ctx, name)) }); }
+        catch (e) { results.push({ name, ok: false, reason: e.message }); }
+      }
+    }
+    return results;
+  }
+
+  return { list, commandNames, start, stop, startAll, stopAll, stopThenStart, restart, restartAll, viewOutput, openScriptDir, readEnvWindow, saveEnvWindow };
 }

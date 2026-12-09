@@ -17,9 +17,17 @@ AFTER_LIMIT="${RUNNER_STOP_AFTER_LIMIT:-120}"
 TARGET="$RUNNER_TERMINAL"
 WITH_ENV="$(dirname "${BASH_SOURCE[0]}")/run-with-env.sh" # the wrapper sits next to this script
 
-# Gone only when hc says so. A failed call says nothing, so the run counts as still there.
+# Gone only when hc says so: finished, no such terminal, or a kept-as-tab terminal (still live) whose foreground pid is no
+# longer its runner.pid label (the same rule the runner list uses for "running"). A failed call says nothing, so the run counts as still there.
 is_gone() {
-  "$HC" get --json "$1" 2>/dev/null | grep -Eq '"state": ?"finished"|"kind": ?"not_found"'
+  local out label fg
+  out=$("$HC" get --json "$1" 2>/dev/null) || return 1
+  printf '%s' "$out" | grep -Eq '"state": ?"finished"|"kind": ?"not_found"' && return 0
+  printf '%s' "$out" | grep -Eq '"state": ?"live"' || return 1
+  label=$(printf '%s' "$out" | grep -oE '"runner\.pid": ?"[0-9]+"' | head -1 | sed -E 's/.*"([0-9]+)"$/\1/')
+  [ -n "$label" ] || return 1
+  fg=$(printf '%s' "$out" | grep -oE '"foreground": ?\{[^}]*\}' | grep -oE '"pid": ?[0-9]+' | tail -1 | sed -E 's/.*: ?//')
+  [ "$fg" != "$label" ]
 }
 
 # Let the stop before this one (全部停止) finish first, but never wait for ever.

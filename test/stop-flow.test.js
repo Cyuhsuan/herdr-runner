@@ -19,7 +19,11 @@ t=\${!#}
 case "$cmd" in
   get)
     if [ -f "$S/get-fail" ]; then echo "hc: busy" >&2; exit 1; fi
-    echo "{\\"address\\":\\"$t\\",\\"state\\":\\"$(cat "$S/$t.state")\\"}" ;;
+    if [ -f "$S/$t.kept" ]; then
+      echo "{\\"address\\":\\"$t\\",\\"labels\\":{\\"runner.pid\\":\\"55\\"},\\"state\\":\\"$(cat "$S/$t.state")\\",\\"foreground\\":{\\"name\\":\\"zsh\\",\\"pid\\":$(cat "$S/$t.kept")}}"
+    else
+      echo "{\\"address\\":\\"$t\\",\\"state\\":\\"$(cat "$S/$t.state")\\"}"
+    fi ;;
   interrupt)
     if [ -f "$S/ignore-interrupt" ]; then echo '{"key":"ctrl+c","outcome":"unknown"}'; else echo finished > "$S/$t.state"; echo '{"key":"ctrl+c","outcome":"exited"}'; fi ;;
   kill)
@@ -155,6 +159,41 @@ test("RUNNER_AFTER holds the flow back until that terminal has ended", async () 
     assert.equal(w.verbs().some((v) => v === "stop.sh" || v === "interrupt"), false);
     w.state("t0", "finished");
     assert.equal(await done, 0);
+    assert.ok(w.verbs().includes("interrupt"));
+  } finally {
+    w.cleanup();
+  }
+});
+
+// A run kept as a tab: still live, but the foreground is a shell with another pid than runner.pid (55).
+
+test("RUNNER_AFTER on a terminal kept as a tab counts as ended: asked once, no waiting for the limit", async () => {
+  const w = world("true");
+  try {
+    w.state("t0", "live");
+    writeFileSync(join(w.dir, "t0.kept"), "777\n");
+    assert.equal(await w.run({ RUNNER_AFTER: "t0", RUNNER_STOP_AFTER_LIMIT: "5" }).done, 0);
+    assert.equal(w.log().filter((l) => l === "get --json t0").length, 1);
+    assert.ok(w.verbs().includes("interrupt"));
+  } finally {
+    w.cleanup();
+  }
+});
+
+test("a target kept as a tab after stop.sh counts as gone: no Ctrl-C and no kill", async () => {
+  const w = world('echo 777 > "$STATE/t1.kept"');
+  try {
+    assert.equal(await w.run().done, 0);
+    assert.equal(w.verbs().some((v) => v === "interrupt" || v === "kill"), false);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test("a live target whose foreground is still the run is not gone", async () => {
+  const w = world('echo 55 > "$STATE/t1.kept"');
+  try {
+    assert.equal(await w.run().done, 0);
     assert.ok(w.verbs().includes("interrupt"));
   } finally {
     w.cleanup();

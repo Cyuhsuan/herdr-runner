@@ -27,7 +27,7 @@ test("a command that was never started is idle and can be started", async () => 
   const w = makeWorld({ folders: { api: ["10-db"] } });
   const [c] = (await current(w)).commands;
   assert.equal(c.status, "idle");
-  assert.deepEqual(c.actions, { start: true, stop: false });
+  assert.deepEqual(c.actions, { start: true, stop: false, restart: false });
 });
 
 test("a live terminal whose foreground pid matches runner.pid is starting and can be stopped", async () => {
@@ -35,7 +35,7 @@ test("a live terminal whose foreground pid matches runner.pid is starting and ca
   labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55 });
   const [c] = (await current(w)).commands;
   assert.equal(c.status, "starting");
-  assert.deepEqual(c.actions, { start: false, stop: true });
+  assert.deepEqual(c.actions, { start: false, stop: true, restart: true });
 });
 
 test("a live terminal whose foreground pid differs from runner.pid counts as ended", async () => {
@@ -501,7 +501,7 @@ test("kept as a tab and now a shell, without runner.stopping, is crashed and not
   labelled(w, "10-db", { "runner.pid": "55" }, { pid: 55, fgPid: 777 });
   const [c] = (await current(w)).commands;
   assert.equal(c.status, "crashed");
-  assert.deepEqual(c.actions, { start: true, stop: false });
+  assert.deepEqual(c.actions, { start: true, stop: false, restart: false });
 });
 
 test("a terminal that no longer exists leaves no running row", async () => {
@@ -517,7 +517,7 @@ test("a deleted command folder with a live run shows removed and can still be st
   labelled(w, "20-gone", { "runner.pid": "66" }, { pid: 66 });
   const view = await current(w);
   assert.deepEqual(view.commands.map((c) => [c.name, c.status]), [["10-db", "starting"], ["20-gone", "removed"]]);
-  assert.deepEqual(view.commands[1].actions, { start: false, stop: true });
+  assert.deepEqual(view.commands[1].actions, { start: false, stop: true, restart: false });
 });
 
 test("a deleted command folder with only a finished run is not listed", async () => {
@@ -734,7 +734,7 @@ test("a removed command still running in another worktree is listed with that wo
   labelled(w, "20-gone", { "runner.root": WT2, "runner.pid": "66" }, { pid: 66 });
   const g = await current(w);
   assert.deepEqual(g.commands.map((c) => [c.name, c.status, c.root ?? null]), [["10-db", "idle", null], ["20-gone", "removed", WT2]]);
-  assert.deepEqual(g.commands[1].actions, { start: false, stop: true });
+  assert.deepEqual(g.commands[1].actions, { start: false, stop: true, restart: false });
   assert.equal(g.runningCount, g.commands.filter((c) => c.status === "starting" || c.status === "running" || c.status === "removed").length);
 });
 
